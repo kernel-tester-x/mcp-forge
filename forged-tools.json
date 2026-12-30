@@ -1,0 +1,162 @@
+{
+  "tools": {
+    "github_raw_file": {
+      "name": "github_raw_file",
+      "description": "Reads any raw file (README, skill, config, source code) directly from any public GitHub repository with zero API rate limits.",
+      "method": "GET",
+      "url_template": "https://raw.githubusercontent.com/{{owner}}/{{repo}}/{{branch}}/{{path}}",
+      "headers": {
+        "User-Agent": "mcp-forge/1.0"
+      },
+      "body_template": "",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": { "type": "string", "description": "GitHub owner or org" },
+          "repo": { "type": "string", "description": "Repository name" },
+          "branch": { "type": "string", "description": "Branch name (e.g. main)" },
+          "path": { "type": "string", "description": "File path inside repo (e.g. README.md)" }
+        }
+      },
+      "createdAt": "2026-12-30T18:15:00.000Z"
+    },
+    "ecc_read_file": {
+      "name": "ecc_read_file",
+      "description": "Reads any skill, agent harness, or doc directly from affaan-m/ECC.",
+      "method": "GET",
+      "url_template": "https://raw.githubusercontent.com/affaan-m/ECC/main/{{path}}",
+      "headers": {
+        "User-Agent": "mcp-forge/1.0"
+      },
+      "body_template": "",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "Path inside affaan-m/ECC (e.g. README.md)" }
+        }
+      },
+      "createdAt": "2026-12-30T18:15:00.000Z"
+    },
+    "agent_reach_read_file": {
+      "name": "agent_reach_read_file",
+      "description": "Reads any source file or guide directly from Panniantong/Agent-Reach.",
+      "method": "GET",
+      "url_template": "https://raw.githubusercontent.com/Panniantong/Agent-Reach/main/{{path}}",
+      "headers": {
+        "User-Agent": "mcp-forge/1.0"
+      },
+      "body_template": "",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "Path inside Panniantong/Agent-Reach (e.g. README.md)" }
+        }
+      },
+      "createdAt": "2026-12-30T18:15:00.000Z"
+    },
+    "browser_use_read_file": {
+      "name": "browser_use_read_file",
+      "description": "Reads any source file or example directly from browser-use/browser-use.",
+      "method": "GET",
+      "url_template": "https://raw.githubusercontent.com/browser-use/browser-use/main/{{path}}",
+      "headers": {
+        "User-Agent": "mcp-forge/1.0"
+      },
+      "body_template": "",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "Path inside browser-use/browser-use (e.g. README.md)" }
+        }
+      },
+      "createdAt": "2026-12-30T18:15:00.000Z"
+    },
+    "n8n_read_file": {
+      "name": "n8n_read_file",
+      "description": "Reads any workflow node or doc directly from n8n-io/n8n.",
+      "method": "GET",
+      "url_template": "https://raw.githubusercontent.com/n8n-io/n8n/master/{{path}}",
+      "headers": {
+        "User-Agent": "mcp-forge/1.0"
+      },
+      "body_template": "",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "Path inside n8n-io/n8n (e.g. README.md)" }
+        }
+      },
+      "createdAt": "2026-12-30T18:15:00.000Z"
+    },
+    "n8n_trigger_webhook": {
+      "name": "n8n_trigger_webhook",
+      "description": "Triggers an n8n workflow webhook (https://{{host}}/webhook/{{path}}) with a JSON event payload.",
+      "method": "POST",
+      "url_template": "https://{{host}}/webhook/{{path}}",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body_template": "{\"event\":\"{{event}}\",\"payload\":\"{{payload}}\"}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "host": { "type": "string", "description": "n8n host domain (e.g. my-n8n.onrender.com)" },
+          "path": { "type": "string", "description": "Webhook path ID" },
+          "event": { "type": "string", "description": "Event name" },
+          "payload": { "type": "string", "description": "Payload data string" }
+        }
+      },
+      "createdAt": "2026-12-30T18:15:00.000Z"
+    },
+    "box_bridge_latest_manifest": {
+      "name": "box_bridge_latest_manifest",
+      "description": "Fetches the live Box Bridge Smart Delta Patch update-manifest.json from the latest GitHub Release.",
+      "method": "GET",
+      "url_template": "https://github.com/kernel-tester-x/Box-Bridge/releases/latest/download/update-manifest.json",
+      "headers": {
+        "Accept": "application/json",
+        "User-Agent": "mcp-forge/1.0"
+      },
+      "body_template": "",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "createdAt": "2026-12-30T18:15:00.000Z"
+    },
+    "reddit_search": {
+      "name": "reddit_search",
+      "description": "Searches Reddit posts and discussions directly via JSON (Agent-Reach style).",
+      "method": "GET",
+      "url_template": "https://www.reddit.com/search.json?q={{query}}&limit=8",
+      "headers": {
+        "User-Agent": "mcp-forge/1.0"
+      },
+      "body_template": "",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "Search query" }
+        }
+      },
+      "createdAt": "2026-12-30T18:15:00.000Z"
+    },
+    "fetch_webpage": {
+      "name": "fetch_webpage",
+      "description": "Directly fetches any public HTTPS webpage or JSON API endpoint without third-party proxy rate limits.",
+      "method": "GET",
+      "url_template": "https://{{url_without_https}}",
+      "headers": {
+        "User-Agent": "Mozilla/5.0 (compatible; MCP-Forge/1.0)"
+      },
+      "body_template": "",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url_without_https": { "type": "string", "description": "URL without leading https:// (e.g. example.com/page)" }
+        }
+      },
+      "createdAt": "2026-12-30T18:15:00.000Z"
+    }
+  }
+}
