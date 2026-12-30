@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: mcp-forge
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 20
