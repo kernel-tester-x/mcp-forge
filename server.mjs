@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 /**
- * MCP Forge v2.0 — All-in-One Cloud Super-MCP Server (Streamable HTTP 2025-03-26)
+ * MCP Forge v2.1 — All-in-One Cloud Super-MCP Server (Streamable HTTP 2025-03-26)
  * Runs on Render / Node 18+ with ffmpeg-static + yt-dlp_linux.
  *
  * Capabilities:
  * - Dynamic Tool Forging: forge_from_http, forge_from_openapi, forge_from_js, forge_server_scaffold
  * - Universal Web/API Client: http_request (any method, headers, body, HTML-to-clean-text extraction)
  * - Cloud Video & Reel Inspector: inspect_reel (yt-dlp + ffmpeg 2x2/3x2 storyboard grid + captions/subtitles + hosted preview)
+ * - Dense Video Frame Inspector: inspect_video_frames (cached video + custom start/end/fps + 4x4/5x5 grids)
+ * - Telegram Public/Bot Reader: telegram_read_channel (t.me/s/<slug> + Bot API)
+ * - Webpage Markdown Extractor: extract_webpage_markdown
  * - Cloud Compute: run_js (execute async JS in cloud), run_cloud_cmd (run ffmpeg/yt-dlp/curl/node in /tmp)
  * - Cloud Scratchpad: kv_store (get/set/list/delete state across tool calls)
  */
@@ -88,6 +91,50 @@ const BUILTIN_TOOLS = [
       properties: {
         url: { type: "string", description: "Full Instagram Reel/Post, YouTube, TikTok, or X video URL" },
         frames: { type: "integer", description: "Grid frames: 4 (2x2) or 6 (3x2), default 4" },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "inspect_video_frames",
+    description:
+      "Dense Frame-by-Frame Cloud Video Inspector: downloads any Instagram Reel, YouTube, TikTok, X, Telegram, or direct MP4 video (cached 10 min in /tmp for instant zooming), extracts dense frames across any time window (start_sec..end_sec at custom fps up to 10fps), and returns a crisp 4x4 (16-frame) or 5x5 (25-frame) storyboard image + preview URL.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Video URL (Instagram Reel, YouTube, TikTok, X, Telegram post, or direct MP4)" },
+        start_sec: { type: "number", description: "Start time in seconds (default 0)" },
+        end_sec: { type: "number", description: "Optional end time in seconds (for zooming into a specific clip)" },
+        fps: { type: "number", description: "Frames per second to sample (e.g. 1, 2, or 5 for fast-motion zoom; default 1)" },
+        cols: { type: "integer", description: "Grid columns (default 4, max 5)" },
+        rows: { type: "integer", description: "Grid rows (default 4, max 5; 4x4 = 16 frames)" },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "telegram_read_channel",
+    description:
+      "Reads messages from any public Telegram channel or public group (t.me/name, t.me/s/name, @name, or specific post link), OR reads private group updates via an optional Telegram Bot API key.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Public Telegram URL, @username, or channel slug (e.g. https://t.me/durov or durov)" },
+        limit: { type: "integer", description: "Max recent messages to return (default 20, max 50)" },
+        before: { type: "integer", description: "Optional message ID to paginate older messages" },
+        bot_key: { type: "string", description: "Optional Telegram Bot API key for reading private group updates" },
+      },
+    },
+  },
+  {
+    name: "extract_webpage_markdown",
+    description:
+      "Fetches any public webpage or documentation URL and converts it into clean Markdown (preserving headings, code blocks, lists, and links while stripping scripts/styles/boilerplate).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Full http:// or https:// URL" },
+        max_chars: { type: "integer", description: "Max characters to return (default 24000, max 50000)" },
       },
       required: ["url"],
     },
@@ -286,7 +333,7 @@ async function executeForgedTool(tool, args = {}) {
   }
   const url = interpolate(tool.url_template, args);
   const method = (tool.method || "GET").toUpperCase();
-  const headers = { "User-Agent": "MCP-Forge/2.0", ...(tool.headers || {}) };
+  const headers = { "User-Agent": "MCP-Forge/2.1", ...(tool.headers || {}) };
   const opts = { method, headers };
   if (method !== "GET" && method !== "HEAD" && tool.body_template) {
     opts.body = interpolateRaw(tool.body_template, args);
@@ -322,7 +369,7 @@ async function handleToolCall(name, args = {}) {
     if (!/^https?:\/\//i.test(url)) return textErr("url must start with http:// or https://");
     const method = (args.method || "GET").toUpperCase();
     const headers = {
-      "User-Agent": "Mozilla/5.0 (compatible; MCP-Forge/2.0)",
+      "User-Agent": "Mozilla/5.0 (compatible; MCP-Forge/2.1)",
       ...(args.headers || {}),
     };
     const opts = { method, headers, redirect: "follow" };
@@ -438,7 +485,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "forge_from_openapi") {
-    const resp = await fetch(args.spec_url, { headers: { "User-Agent": "MCP-Forge/2.0" } });
+    const resp = await fetch(args.spec_url, { headers: { "User-Agent": "MCP-Forge/2.1" } });
     if (!resp.ok) return textErr(`Failed to fetch OpenAPI spec: HTTP ${resp.status}`);
     const spec = await resp.json();
     const baseUrl = (args.base_url || spec.servers?.[0]?.url || "").replace(/\/+$/, "");
@@ -516,6 +563,18 @@ async function handleToolCall(name, args = {}) {
     return textOk(`Deleted forged tool '${args.name}'.`);
   }
 
+  if (name === "inspect_video_frames") {
+    return await inspectVideoFrames(args);
+  }
+
+  if (name === "telegram_read_channel") {
+    return await readTelegramChannel(args);
+  }
+
+  if (name === "extract_webpage_markdown") {
+    return await extractWebpageMarkdown(args);
+  }
+
   if (name === "inspect_reel") {
     return inspectInstagramReel(String(args.url || ""), Number(args.frames || 4));
   }
@@ -581,6 +640,7 @@ export default {
 async function buildStoryboardGrid(videoPath, gridFrames = 4) {
   if (!FFMPEG_PATH || !fs.existsSync(FFMPEG_PATH)) return null;
   const tile = gridFrames >= 6 ? "3x2" : "2x2";
+  const count = gridFrames >= 6 ? 6 : 4;
   const outId = `grid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.jpg`;
   const outPath = path.join(PREVIEW_DIR, outId);
   try {
@@ -719,6 +779,250 @@ async function inspectInstagramReel(rawUrl, numFrames = 4) {
   return { isError: false, content };
 }
 
+async function inspectVideoFrames(args = {}) {
+  const rawUrl = String(args.url || "").trim();
+  if (!rawUrl) return textErr("url is required");
+  if (!FFMPEG_PATH) return textErr("ffmpeg engine is missing on server");
+
+  const startSec = Math.max(0, Number(args.start_sec) || 0);
+  const endSec = args.end_sec !== undefined && args.end_sec !== null ? Number(args.end_sec) : null;
+  const fps = Math.min(10, Math.max(0.2, Number(args.fps) || 1));
+  const cols = Math.min(5, Math.max(2, Number(args.cols) || 4));
+  const rows = Math.min(5, Math.max(2, Number(args.rows) || 4));
+  const tile = `${cols}x${rows}`;
+
+  const urlHash = crypto.createHash("sha1").update(rawUrl).digest("hex").slice(0, 12);
+  const cachedPath = path.join(os.tmpdir(), `vidcache_${urlHash}.mp4`);
+  let videoPath = "";
+  let downloadNote = "";
+
+  if (fs.existsSync(cachedPath) && fs.statSync(cachedPath).size > 5000) {
+    const ageMs = Date.now() - fs.statSync(cachedPath).mtimeMs;
+    if (ageMs < 10 * 60 * 1000) {
+      videoPath = cachedPath;
+      downloadNote = `Cache hit (${(fs.statSync(cachedPath).size / 1024 / 1024).toFixed(2)} MB)`;
+    }
+  }
+
+  if (!videoPath) {
+    if (/\.mp4(\?|$)/i.test(rawUrl)) {
+      try {
+        const resp = await fetch(rawUrl, { redirect: "follow" });
+        if (resp.ok) {
+          const buf = Buffer.from(await resp.arrayBuffer());
+          fs.writeFileSync(cachedPath, buf);
+          videoPath = cachedPath;
+          downloadNote = `Direct MP4 (${(buf.length / 1024 / 1024).toFixed(2)} MB)`;
+        }
+      } catch (e) {
+        downloadNote = `Direct download error: ${e?.message || e}`;
+      }
+    }
+    if (!videoPath && fs.existsSync(YTDLP_PATH)) {
+      try {
+        await execFileAsync(
+          YTDLP_PATH,
+          [
+            "--no-playlist",
+            "-f", "mp4[filesize<30M]/best[filesize<30M]/worst",
+            "-o", cachedPath,
+            rawUrl,
+          ],
+          { timeout: 35000 }
+        );
+        if (fs.existsSync(cachedPath) && fs.statSync(cachedPath).size > 5000) {
+          videoPath = cachedPath;
+          downloadNote = `Downloaded via yt-dlp (${(fs.statSync(cachedPath).size / 1024 / 1024).toFixed(2)} MB)`;
+        }
+      } catch (e) {
+        return textErr(`Could not download video: ${(e?.stderr || e?.message || "").slice(0, 300)}`);
+      }
+    }
+  }
+
+  if (!videoPath) return textErr("Failed to fetch video (yt-dlp missing or URL blocked).");
+
+  const outId = `frames_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`;
+  const outPath = path.join(PREVIEW_DIR, outId);
+  const ffArgs = ["-y"];
+  if (startSec > 0) ffArgs.push("-ss", String(startSec));
+  ffArgs.push("-i", videoPath);
+  if (endSec !== null && endSec > startSec) {
+    ffArgs.push("-t", String(endSec - startSec));
+  }
+  const scaleW = cols >= 5 ? 260 : 320;
+  ffArgs.push(
+    "-vf", `fps=${fps},scale=${scaleW}:-2,tile=${tile}`,
+    "-frames:v", "1",
+    "-q:v", "4",
+    outPath
+  );
+
+  try {
+    await execFileAsync(FFMPEG_PATH, ffArgs, { timeout: 30000 });
+    if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 1000) {
+      return textErr("ffmpeg produced no frames for this time window (try a lower start_sec or higher fps).");
+    }
+    const buf = fs.readFileSync(outPath);
+    const previewUrl = PUBLIC_BASE ? `${PUBLIC_BASE}/preview/${outId}` : `/preview/${outId}`;
+    const windowStr = endSec !== null ? `${startSec}s..${endSec}s` : `${startSec}s..end`;
+    const summary = [
+      `Video: ${rawUrl}`,
+      `Window: ${windowStr} | Sampled: ${fps} fps | Grid: ${tile} (${cols * rows} frames max)`,
+      downloadNote,
+      `Preview URL: ${previewUrl}`,
+    ].filter(Boolean).join("\n");
+    return {
+      isError: false,
+      content: [
+        { type: "text", text: summary },
+        { type: "image", data: buf.toString("base64"), mimeType: "image/jpeg" },
+      ],
+    };
+  } catch (e) {
+    return textErr(`ffmpeg frame extraction failed: ${(e?.stderr || e?.message || "").slice(0, 300)}`);
+  }
+}
+
+async function readTelegramChannel(args = {}) {
+  const botKey = String(args.bot_key || process.env.TG_BOT_KEY || process.env.TELEGRAM_BOT_TOKEN || "").trim();
+  const rawChannel = String(args.channel || "").trim();
+  const limit = Math.min(50, Math.max(1, Number(args.limit) || 20));
+
+  if (botKey && !rawChannel) {
+    try {
+      const resp = await fetch(`https://api.telegram.org/bot${botKey}/getUpdates?limit=${limit}`);
+      const data = await resp.json();
+      if (!data.ok) return textErr(`Telegram Bot API error: ${JSON.stringify(data)}`);
+      const msgs = (data.result || []).map((u) => {
+        const m = u.message || u.channel_post || u.edited_message;
+        if (!m) return null;
+        return {
+          update_id: u.update_id,
+          chat: m.chat?.title || m.chat?.username || m.chat?.id,
+          from: m.from?.username || m.from?.first_name || "unknown",
+          date: m.date ? new Date(m.date * 1000).toISOString() : "",
+          text: m.text || m.caption || "[media]",
+        };
+      }).filter(Boolean);
+      return textOk(JSON.stringify({ mode: "bot_api", count: msgs.length, messages: msgs }, null, 2));
+    } catch (e) {
+      return textErr(`Telegram Bot fetch failed: ${e?.message || e}`);
+    }
+  }
+
+  if (!rawChannel) {
+    return textErr("Provide a public Telegram channel/group link (e.g. https://t.me/channelname) or a bot_key.");
+  }
+
+  if (/t\.me\/\+/i.test(rawChannel) || /joinchat/i.test(rawChannel)) {
+    return textErr(
+      "This is a private Telegram invite link. Public web preview only works on public channels/groups (t.me/username). For private groups, add a Telegram Bot (@BotFather) to the group and set TELEGRAM_BOT_TOKEN on Render."
+    );
+  }
+
+  const slugMatch = rawChannel.match(/(?:t\.me\/(?:s\/)?|@)([A-Za-z0-9_]{3,})/i);
+  const slug = slugMatch ? slugMatch[1] : rawChannel.replace(/[^A-Za-z0-9_]/g, "");
+  if (!slug) return textErr("Could not extract Telegram channel username from input.");
+
+  const beforeParam = args.before ? `?before=${encodeURIComponent(args.before)}` : "";
+  const url = `https://t.me/s/${slug}${beforeParam}`;
+  try {
+    const resp = await fetch(url, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+      redirect: "follow",
+    });
+    if (!resp.ok) return textErr(`Telegram web preview returned HTTP ${resp.status} for ${url}`);
+    const html = await resp.text();
+    const blocks = html.split('<div class="tgme_widget_message_wrap');
+    const messages = [];
+    for (let i = 1; i < blocks.length; i++) {
+      const b = blocks[i];
+      const postMatch = b.match(/data-post="([^"]+)"/);
+      const timeMatch = b.match(/datetime="([^"]+)"/);
+      const authorMatch = b.match(/class="tgme_widget_message_owner_name"[^>]*>([\s\S]*?)<\/a>/i);
+      const textMatch = b.match(/class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+      const viewsMatch = b.match(/class="tgme_widget_message_views"[^>]*>([^<]+)</i);
+      const text = textMatch
+        ? textMatch[1]
+            .replace(/<br\s*\/?>/gi, "\n")
+            .replace(/<[^>]+>/g, "")
+            .replace(/&amp;/g, "&")
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;/g, "'")
+            .trim()
+        : "";
+      const author = authorMatch ? authorMatch[1].replace(/<[^>]+>/g, "").trim() : slug;
+      if (text || postMatch) {
+        messages.push({
+          post: postMatch ? postMatch[1] : "",
+          author,
+          date: timeMatch ? timeMatch[1] : "",
+          views: viewsMatch ? viewsMatch[1].trim() : "",
+          text: text || "[media/non-text post]",
+        });
+      }
+    }
+    const sliced = messages.slice(-limit);
+    return textOk(
+      JSON.stringify(
+        { channel: slug, url, total_parsed: messages.length, returned: sliced.length, messages: sliced },
+        null,
+        2
+      )
+    );
+  } catch (e) {
+    return textErr(`Telegram fetch failed: ${e?.message || e}`);
+  }
+}
+
+async function extractWebpageMarkdown(args = {}) {
+  const url = String(args.url || "").trim();
+  if (!/^https?:\/\//i.test(url)) return textErr("url must start with http:// or https://");
+  const maxChars = Math.min(50000, Math.max(1000, Number(args.max_chars) || 24000));
+  try {
+    const resp = await fetch(url, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; MCP-Forge/2.1)",
+        "Accept": "text/html,application/xhtml+xml,text/plain,application/json",
+      },
+      redirect: "follow",
+    });
+    const raw = await resp.text();
+    if (!resp.ok) return textErr(`HTTP ${resp.status} ${resp.statusText}: ${raw.slice(0, 500)}`);
+    let md = raw
+      .replace(/<script[\s\S]*?<\/script>/gi, "")
+      .replace(/<style[\s\S]*?<\/style>/gi, "")
+      .replace(/<nav[\s\S]*?<\/nav>/gi, "")
+      .replace(/<footer[\s\S]*?<\/footer>/gi, "")
+      .replace(/<h1[^>]*>([\s\S]*?)<\/h1>/gi, "\n# $1\n")
+      .replace(/<h2[^>]*>([\s\S]*?)<\/h2>/gi, "\n## $1\n")
+      .replace(/<h3[^>]*>([\s\S]*?)<\/h3>/gi, "\n### $1\n")
+      .replace(/<pre[^>]*>([\s\S]*?)<\/pre>/gi, "\n```\n$1\n```\n")
+      .replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, "`$1`")
+      .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, "- $1\n")
+      .replace(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, "[$2]($1)")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<\/p>/gi, "\n\n")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    return textOk(`URL: ${url} (HTTP ${resp.status})\n\n${md.slice(0, maxChars)}`);
+  } catch (e) {
+    return textErr(`Webpage extract failed: ${e?.message || e}`);
+  }
+}
+
 function textOk(text) {
   return { isError: false, content: [{ type: "text", text }] };
 }
@@ -755,7 +1059,7 @@ const server = http.createServer(async (req, res) => {
       JSON.stringify({
         status: "ok",
         server: "mcp-forge",
-        version: "2.0.0",
+        version: "2.1.0",
         builtinTools: BUILTIN_TOOLS.length,
         forgedTools: Object.keys(reg.tools).length,
         engines: { ffmpeg: Boolean(FFMPEG_PATH), ytdlp: fs.existsSync(YTDLP_PATH) },
@@ -792,7 +1096,7 @@ const server = http.createServer(async (req, res) => {
       result = {
         protocolVersion: params.protocolVersion || "2025-03-26",
         capabilities: { tools: { listChanged: true } },
-        serverInfo: { name: "mcp-forge", version: "2.0.0" },
+        serverInfo: { name: "mcp-forge", version: "2.1.0" },
       };
     } else if (method === "ping") {
       result = {};
@@ -824,5 +1128,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`MCP Forge v2.0 listening on http://0.0.0.0:${PORT}/mcp`);
+  console.log(`MCP Forge v2.1 listening on http://0.0.0.0:${PORT}/mcp`);
 });
