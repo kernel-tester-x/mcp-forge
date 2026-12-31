@@ -110,12 +110,31 @@ const BUILTIN_TOOLS = [
       required: ["name"],
     },
   },
+  {
+    name: "inspect_reel",
+    description: "Inspects a public Instagram Reel or Post URL: fetches caption, author, metadata, and returns the cover/thumbnail frame as a native image block so the AI can see it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Full Instagram Reel/Post URL or shortcode" },
+      },
+      required: ["url"],
+    },
+  },
 ];
 
 function interpolate(template, args = {}) {
-  return String(template || "").replace(/\{\{(\w+)\}\}/g, (_, key) =>
-    args[key] !== undefined && args[key] !== null ? encodeURIComponent(String(args[key])) : ""
-  );
+  return String(template || "").replace(/\{\{(\w+)\}\}/g, (_, key) => {
+    if (args[key] === undefined || args[key] === null) return "";
+    const val = String(args[key]);
+    if (key === "url" || key === "url_without_https") {
+      return val.replace(/^https?:\/\//i, "");
+    }
+    if (key === "path") {
+      return val.split("/").map(encodeURIComponent).join("/");
+    }
+    return encodeURIComponent(val);
+  });
 }
 
 function interpolateRaw(template, args = {}) {
@@ -261,6 +280,10 @@ async function handleToolCall(name, args = {}) {
     return textOk(`Deleted forged tool '${args.name}'.`);
   }
 
+  if (name === "inspect_reel") {
+    return inspectInstagramReel(String(args.url || ""));
+  }
+
   if (reg.tools[name]) {
     return executeForgedTool(reg.tools[name], args);
   }
@@ -317,6 +340,106 @@ export default {
     return reply({});
   },
 };`;
+}
+
+async function inspectInstagramReel(rawUrl) {
+  const m = rawUrl.match(/(?:reel|reels|p)\/([A-Za-z0-9_-]+)/i);
+  const shortcode = m ? m[1] : rawUrl.trim().replace(/[^A-Za-z0-9_-]/g, "");
+  if (!shortcode) return textErr("Could not extract Instagram Reel shortcode from URL.");
+
+  const ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+  const urls = [
+    `https://www.instagram.com/reel/${shortcode}/embed/captioned/`,
+    `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
+    `https://www.instagram.com/reel/${shortcode}/`,
+  ];
+
+  let html = "";
+  let usedUrl = "";
+  let lastStatus = 0;
+
+  for (const u of urls) {
+    try {
+      const resp = await fetch(u, {
+        headers: {
+          "User-Agent": ua,
+          "Accept": "text/html,application/xhtml+xml",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+        redirect: "follow",
+      });
+      lastStatus = resp.status;
+      const body = await resp.text();
+      if (resp.ok && body.length > 500 && !body.includes("accounts/login")) {
+        html = body;
+        usedUrl = u;
+        break;
+      }
+      if (!html && body.length > 200) {
+        html = body;
+        usedUrl = u;
+      }
+    } catch {}
+  }
+
+  if (!html) return textErr(`Instagram did not return content (HTTP ${lastStatus}).`);
+
+  const decode = (s) =>
+    String(s || "")
+      .replace(/&amp;/g, "&")
+      .replace(/&quot;/g, '"')
+      .replace(/&#x27;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\\//g, "/")
+      .trim();
+
+  const meta = (prop) => {
+    const r = new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']+)["']`, "i");
+    const hit = html.match(r);
+    return hit ? decode(hit[1]) : "";
+  };
+
+  const title = meta("og:title") || (html.match(/<title>([^<]+)<\/title>/i)?.[1] || "").trim();
+  const ogDesc = meta("og:description");
+  const captionBlock = html.match(/class="Caption"[^>]*>([\s\S]*?)<div class="CaptionComments"/i)?.[1] || "";
+  const cleanCaption = decode(captionBlock.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
+  const username = (html.match(/class="UsernameText"[^>]*>([^<]+)</i)?.[1] || "").trim();
+  const imgUrl =
+    meta("og:image") ||
+    decode(html.match(/class="EmbeddedMediaImage"[^>]+src="([^"]+)"/i)?.[1] || "") ||
+    decode(html.match(/"display_url":"([^"]+)"/i)?.[1] || "");
+  const videoUrl = decode(html.match(/"video_url":"([^"]+)"/i)?.[1] || "");
+
+  const loginWalled = /login/i.test(title) || (!cleanCaption && !ogDesc && !imgUrl);
+
+  const summary = [
+    `Shortcode: ${shortcode}`,
+    `Fetched: ${usedUrl} (HTTP ${lastStatus})`,
+    username ? `Author: @${username}` : "",
+    title ? `Title: ${title}` : "",
+    cleanCaption ? `Caption: ${cleanCaption}` : ogDesc ? `Description: ${ogDesc}` : "",
+    videoUrl ? `Direct Video URL: ${videoUrl}` : "",
+    loginWalled ? "Status: Instagram returned a login wall or blocked Render's cloud IP — use Box Bridge on your phone to view it directly on your residential IP." : "",
+  ].filter(Boolean).join("\n");
+
+  const content = [{ type: "text", text: summary }];
+
+  if (imgUrl && /^https?:\/\//i.test(imgUrl)) {
+    try {
+      const imgResp = await fetch(imgUrl, { headers: { "User-Agent": ua } });
+      if (imgResp.ok) {
+        const buf = Buffer.from(await imgResp.arrayBuffer());
+        if (buf.length > 1000 && buf.length < 4 * 1024 * 1024) {
+          const mimeType = imgResp.headers.get("content-type")?.split(";")[0] || "image/jpeg";
+          content.push({ type: "image", data: buf.toString("base64"), mimeType });
+        }
+      }
+    } catch {}
+  }
+
+  return { isError: false, content };
 }
 
 function textOk(text) {
