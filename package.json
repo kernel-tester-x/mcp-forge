@@ -1,10 +1,14 @@
 {
   "name": "mcp-forge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
-  "description": "Meta-MCP Server: dynamically forge, hot-load, call, and export MCP servers from any HTTP API, OpenAPI spec, or GitHub source.",
+  "description": "Meta-MCP Server with Cloud Video/Reel Frame Extractor (ffmpeg + yt-dlp) and dynamic HTTP/OpenAPI tool forging.",
   "scripts": {
+    "postinstall": "node -e \"import('node:fs').then(async fs=>{fs.mkdirSync('bin',{recursive:true});try{const r=await fetch('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux',{redirect:'follow'});if(r.ok){fs.writeFileSync('bin/yt-dlp',Buffer.from(await r.arrayBuffer()));fs.chmodSync('bin/yt-dlp',0o755);console.log('yt-dlp_linux installed');}}catch(e){console.log('yt-dlp skip:',e.message);}})\"",
     "start": "node server.mjs"
+  },
+  "dependencies": {
+    "ffmpeg-static": "^5.2.0"
   },
   "engines": {
     "node": ">=18"

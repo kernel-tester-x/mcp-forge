@@ -10,6 +10,17 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import os from "node:os";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+const execFileAsync = promisify(execFile);
+
+let FFMPEG_PATH = "";
+try {
+  const mod = await import("ffmpeg-static");
+  FFMPEG_PATH = mod.default || "";
+} catch {}
+const YTDLP_PATH = path.join(process.cwd(), "bin", "yt-dlp");
 
 const PORT = Number(process.env.PORT || 8788);
 const BEARER_TOKEN = process.env.MCP_FORGE_TOKEN || "";
@@ -112,11 +123,12 @@ const BUILTIN_TOOLS = [
   },
   {
     name: "inspect_reel",
-    description: "Inspects a public Instagram Reel or Post URL: fetches caption, author, metadata, and returns the cover/thumbnail frame as a native image block so the AI can see it.",
+    description: "Cloud Video & Instagram Reel Inspector: extracts author, caption, metadata, and up to 5 actual video keyframes (via embed CDN + yt-dlp + ffmpeg in the cloud) returned as native MCP image blocks so the AI can visually see what happens inside the Reel or video.",
     inputSchema: {
       type: "object",
       properties: {
-        url: { type: "string", description: "Full Instagram Reel/Post URL or shortcode" },
+        url: { type: "string", description: "Full Instagram Reel/Post, YouTube, TikTok, or video URL" },
+        frames: { type: "integer", description: "Number of video keyframes to extract (default 4, max 6)" },
       },
       required: ["url"],
     },
@@ -281,7 +293,7 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "inspect_reel") {
-    return inspectInstagramReel(String(args.url || ""));
+    return inspectInstagramReel(String(args.url || ""), Number(args.frames || 4));
   }
 
   if (reg.tools[name]) {
@@ -342,104 +354,200 @@ export default {
 };`;
 }
 
-async function inspectInstagramReel(rawUrl) {
-  const m = rawUrl.match(/(?:reel|reels|p)\/([A-Za-z0-9_-]+)/i);
-  const shortcode = m ? m[1] : rawUrl.trim().replace(/[^A-Za-z0-9_-]/g, "");
-  if (!shortcode) return textErr("Could not extract Instagram Reel shortcode from URL.");
+async function extractFramesWithFfmpeg(videoPath, maxFrames = 4) {
+  if (!FFMPEG_PATH || !fs.existsSync(FFMPEG_PATH)) return [];
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcpf-"));
+  const outPattern = path.join(tmpDir, "frame_%02d.jpg");
+  try {
+    // Extract evenly distributed frames using thumbnail/select filter, scaled to 480px wide
+    await execFileAsync(
+      FFMPEG_PATH,
+      [
+        "-y",
+        "-i", videoPath,
+        "-vf", `fps=1/3,scale=480:-2`,
+        "-frames:v", String(Math.min(Math.max(maxFrames, 1), 6)),
+        "-q:v", "6",
+        outPattern,
+      ],
+      { timeout: 25000 }
+    );
+    let files = fs.readdirSync(tmpDir).filter((f) => f.endsWith(".jpg")).sort();
+    // If video was very short (<3s), fallback to 1fps
+    if (files.length < 2) {
+      await execFileAsync(
+        FFMPEG_PATH,
+        [
+          "-y",
+          "-i", videoPath,
+          "-vf", "fps=1,scale=480:-2",
+          "-frames:v", String(Math.min(Math.max(maxFrames, 1), 6)),
+          "-q:v", "6",
+          outPattern,
+        ],
+        { timeout: 25000 }
+      );
+      files = fs.readdirSync(tmpDir).filter((f) => f.endsWith(".jpg")).sort();
+    }
+    const blocks = [];
+    for (const f of files.slice(0, maxFrames)) {
+      const buf = fs.readFileSync(path.join(tmpDir, f));
+      if (buf.length > 500 && buf.length < 1500000) {
+        blocks.push({ type: "image", data: buf.toString("base64"), mimeType: "image/jpeg" });
+      }
+    }
+    return blocks;
+  } catch {
+    return [];
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+}
 
+async function inspectInstagramReel(rawUrl, numFrames = 4) {
+  const maxFrames = Math.min(Math.max(Number(numFrames) || 4, 1), 6);
   const ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-  const urls = [
-    `https://www.instagram.com/reel/${shortcode}/embed/captioned/`,
-    `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
-    `https://www.instagram.com/reel/${shortcode}/`,
-  ];
+  const m = rawUrl.match(/(?:reel|reels|p)\/([A-Za-z0-9_-]+)/i);
+  const isInstagram = /instagram\.com/i.test(rawUrl) || (!/^https?:\/\//i.test(rawUrl) && !!m);
+  const shortcode = m ? m[1] : "";
 
   let html = "";
-  let usedUrl = "";
+  let usedUrl = rawUrl;
   let lastStatus = 0;
 
-  for (const u of urls) {
-    try {
-      const resp = await fetch(u, {
-        headers: {
-          "User-Agent": ua,
-          "Accept": "text/html,application/xhtml+xml",
-          "Accept-Language": "en-US,en;q=0.9",
-        },
-        redirect: "follow",
-      });
-      lastStatus = resp.status;
-      const body = await resp.text();
-      if (resp.ok && body.length > 500 && !body.includes("accounts/login")) {
-        html = body;
-        usedUrl = u;
-        break;
-      }
-      if (!html && body.length > 200) {
-        html = body;
-        usedUrl = u;
-      }
-    } catch {}
+  if (isInstagram && shortcode) {
+    const urls = [
+      `https://www.instagram.com/reel/${shortcode}/embed/captioned/`,
+      `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
+    ];
+    for (const u of urls) {
+      try {
+        const resp = await fetch(u, {
+          headers: { "User-Agent": ua, "Accept": "text/html,application/xhtml+xml", "Accept-Language": "en-US,en;q=0.9" },
+          redirect: "follow",
+        });
+        lastStatus = resp.status;
+        const body = await resp.text();
+        if (resp.ok && body.length > 500) {
+          html = body;
+          usedUrl = u;
+          break;
+        }
+      } catch {}
+    }
   }
-
-  if (!html) return textErr(`Instagram did not return content (HTTP ${lastStatus}).`);
 
   const decode = (s) =>
     String(s || "")
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\\//g, "/")
       .replace(/&amp;/g, "&")
       .replace(/&quot;/g, '"')
       .replace(/&#x27;/g, "'")
       .replace(/&lt;/g, "<")
       .replace(/&gt;/g, ">")
-      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
-      .replace(/\\\//g, "/")
       .trim();
 
-  const meta = (prop) => {
-    const r = new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']+)["']`, "i");
-    const hit = html.match(r);
-    return hit ? decode(hit[1]) : "";
-  };
-
-  const title = meta("og:title") || (html.match(/<title>([^<]+)<\/title>/i)?.[1] || "").trim();
-  const ogDesc = meta("og:description");
   const captionBlock = html.match(/class="Caption"[^>]*>([\s\S]*?)<div class="CaptionComments"/i)?.[1] || "";
   const cleanCaption = decode(captionBlock.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
   const username = (html.match(/class="UsernameText"[^>]*>([^<]+)</i)?.[1] || "").trim();
-  const imgUrl =
-    meta("og:image") ||
-    decode(html.match(/class="EmbeddedMediaImage"[^>]+src="([^"]+)"/i)?.[1] || "") ||
-    decode(html.match(/"display_url":"([^"]+)"/i)?.[1] || "");
-  const videoUrl = decode(html.match(/"video_url":"([^"]+)"/i)?.[1] || "");
 
-  const loginWalled = /login/i.test(title) || (!cleanCaption && !ogDesc && !imgUrl);
+  // Extract direct video_url or high-res scontent image from embed HTML (any attribute order or JSON)
+  let videoUrl =
+    decode(html.match(/"video_url"\s*:\s*"([^"]+)"/i)?.[1] || "") ||
+    decode(html.match(/https?:\\?\/\\?\/[^"'\s<>]+?\.mp4[^"'\s<>]*/i)?.[0] || "");
 
-  const summary = [
-    `Shortcode: ${shortcode}`,
-    `Fetched: ${usedUrl} (HTTP ${lastStatus})`,
-    username ? `Author: @${username}` : "",
-    title ? `Title: ${title}` : "",
-    cleanCaption ? `Caption: ${cleanCaption}` : ogDesc ? `Description: ${ogDesc}` : "",
-    videoUrl ? `Direct Video URL: ${videoUrl}` : "",
-    loginWalled ? "Status: Instagram returned a login wall or blocked Render's cloud IP — use Box Bridge on your phone to view it directly on your residential IP." : "",
-  ].filter(Boolean).join("\n");
+  let imgUrl =
+    decode(html.match(/"display_url"\s*:\s*"([^"]+)"/i)?.[1] || "") ||
+    decode(html.match(/<img[^>]*class="[^"]*EmbeddedMediaImage[^"]*"[^>]*src="([^"]+)"/i)?.[1] || "") ||
+    decode(html.match(/<img[^>]*src="([^"]+)"[^>]*class="[^"]*EmbeddedMediaImage[^"]*"/i)?.[1] || "");
 
-  const content = [{ type: "text", text: summary }];
+  if (!imgUrl && html) {
+    const allImgs = [...html.matchAll(/https?:\\?\/\\?\/scontent[^"'\s<>]+/gi)]
+      .map((x) => decode(x[0]))
+      .filter((u) => !u.includes("150x150") && !u.includes("s150x150") && (u.includes(".jpg") || u.includes(".webp") || u.includes("cdninstagram")));
+    if (allImgs.length) imgUrl = allImgs[0];
+  }
 
-  if (imgUrl && /^https?:\/\//i.test(imgUrl)) {
+  const imageBlocks = [];
+  const notes = [];
+  let tmpVideo = "";
+
+  // 1. Try downloading video directly if videoUrl found in embed HTML
+  if (videoUrl && /^https?:\/\//i.test(videoUrl)) {
+    try {
+      const vResp = await fetch(videoUrl, { headers: { "User-Agent": ua } });
+      if (vResp.ok) {
+        const buf = Buffer.from(await vResp.arrayBuffer());
+        if (buf.length > 5000 && buf.length < 35 * 1024 * 1024) {
+          tmpVideo = path.join(os.tmpdir(), `reel_${Date.now()}.mp4`);
+          fs.writeFileSync(tmpVideo, buf);
+          notes.push(`Downloaded direct video (${(buf.length / 1024 / 1024).toFixed(2)} MB)`);
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Fallback: use yt-dlp in the cloud to fetch video (works for Instagram, YouTube, TikTok, X)
+  if (!tmpVideo && fs.existsSync(YTDLP_PATH)) {
+    const outPath = path.join(os.tmpdir(), `ytdlp_${Date.now()}.mp4`);
+    try {
+      await execFileAsync(
+        YTDLP_PATH,
+        [
+          "--no-playlist",
+          "-f", "mp4[filesize<25M]/best[filesize<25M]/worst",
+          "-o", outPath,
+          rawUrl,
+        ],
+        { timeout: 30000 }
+      );
+      if (fs.existsSync(outPath) && fs.statSync(outPath).size > 5000) {
+        tmpVideo = outPath;
+        notes.push(`Downloaded via yt-dlp (${(fs.statSync(outPath).size / 1024 / 1024).toFixed(2)} MB)`);
+      }
+    } catch (e) {
+      notes.push(`yt-dlp note: ${(e?.stderr || e?.message || "").slice(0, 180)}`);
+    }
+  }
+
+  // 3. Extract multi-frame visual storyboard via ffmpeg-static
+  if (tmpVideo) {
+    const frames = await extractFramesWithFfmpeg(tmpVideo, maxFrames);
+    imageBlocks.push(...frames);
+    notes.push(`Extracted ${frames.length} video keyframes via ffmpeg`);
+    try { fs.unlinkSync(tmpVideo); } catch {}
+  }
+
+  // 4. Fallback: fetch high-res cover thumbnail if no video frames extracted
+  if (!imageBlocks.length && imgUrl && /^https?:\/\//i.test(imgUrl)) {
     try {
       const imgResp = await fetch(imgUrl, { headers: { "User-Agent": ua } });
       if (imgResp.ok) {
         const buf = Buffer.from(await imgResp.arrayBuffer());
         if (buf.length > 1000 && buf.length < 4 * 1024 * 1024) {
           const mimeType = imgResp.headers.get("content-type")?.split(";")[0] || "image/jpeg";
-          content.push({ type: "image", data: buf.toString("base64"), mimeType });
+          imageBlocks.push({ type: "image", data: buf.toString("base64"), mimeType });
+          notes.push("Attached cover thumbnail image");
         }
       }
     } catch {}
   }
 
-  return { isError: false, content };
+  const summary = [
+    shortcode ? `Shortcode: ${shortcode}` : `URL: ${rawUrl}`,
+    lastStatus ? `Embed Fetch: ${usedUrl} (HTTP ${lastStatus})` : "",
+    username ? `Author: @${username}` : "",
+    cleanCaption ? `Caption: ${cleanCaption}` : "",
+    `Cloud Engines: ffmpeg=${FFMPEG_PATH ? "ready" : "missing"}, yt-dlp=${fs.existsSync(YTDLP_PATH) ? "ready" : "missing"}`,
+    `Visual Frames Returned: ${imageBlocks.length}`,
+    ...notes,
+  ].filter(Boolean).join("\n");
+
+  return {
+    isError: false,
+    content: [{ type: "text", text: summary }, ...imageBlocks],
+  };
 }
 
 function textOk(text) {
