@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * MCP Forge v3.1 — All-in-One Cloud Super-MCP Server (Streamable HTTP 2025-03-26)
+ * MCP Forge v3.0 — All-in-One Cloud Super-MCP Server (Streamable HTTP 2025-03-26)
  * Runs on Render / Node 18+ with ffmpeg-static + yt-dlp_linux + GramJS MTProto.
  */
 import http from "node:http";
@@ -528,7 +528,7 @@ async function executeForgedTool(tool, args = {}) {
   }
   const url = interpolate(tool.url_template, args);
   const method = (tool.method || "GET").toUpperCase();
-  const headers = { "User-Agent": "MCP-Forge/3.1", ...(tool.headers || {}) };
+  const headers = { "User-Agent": "MCP-Forge/3.0", ...(tool.headers || {}) };
   const opts = { method, headers };
   if (method !== "GET" && method !== "HEAD" && tool.body_template) {
     opts.body = interpolateRaw(tool.body_template, args);
@@ -659,7 +659,7 @@ async function handleToolCall(name, args = {}) {
     const url = String(args.url || "").trim();
     if (!/^https?:\/\//i.test(url)) return textErr("url must start with http:// or https://");
     const method = (args.method || "GET").toUpperCase();
-    const headers = { "User-Agent": "Mozilla/5.0 (compatible; MCP-Forge/3.1)", ...(args.headers || {}) };
+    const headers = { "User-Agent": "Mozilla/5.0 (compatible; MCP-Forge/3.0)", ...(args.headers || {}) };
     const opts = { method, headers, redirect: "follow" };
     if (method !== "GET" && method !== "HEAD" && args.body !== undefined) {
       opts.body = typeof args.body === "string" ? args.body : JSON.stringify(args.body);
@@ -732,7 +732,7 @@ async function handleToolCall(name, args = {}) {
     return textOk(`Forged JS tool '${cleanName}'. Total forged: ${Object.keys(reg.tools).length}.`);
   }
   if (name === "forge_from_openapi") {
-    const resp = await fetch(args.spec_url, { headers: { "User-Agent": "MCP-Forge/3.1" } });
+    const resp = await fetch(args.spec_url, { headers: { "User-Agent": "MCP-Forge/3.0" } });
     if (!resp.ok) return textErr(`Failed to fetch OpenAPI spec: HTTP ${resp.status}`);
     const spec = await resp.json();
     const baseUrl = (args.base_url || spec.servers?.[0]?.url || "").replace(/\/+$/, "");
@@ -950,6 +950,73 @@ async function readJsonBody(req) {
   return JSON.parse(raw || "{}");
 }
 
+
+// ── Permanent Static Relay for Box Bridge Android ──────────────────────────
+const BRIDGE_RELAY_FILE = "/tmp/box_bridge_relay.json";
+const BRIDGE_RELAY_SECRET = process.env.BRIDGE_RELAY_SECRET || "";
+
+function loadBridgeRelay() {
+  try {
+    if (fs.existsSync(BRIDGE_RELAY_FILE)) {
+      return JSON.parse(fs.readFileSync(BRIDGE_RELAY_FILE, "utf8"));
+    }
+  } catch {}
+  return { url: null, version: null, updatedAt: null };
+}
+
+let bridgeRelay = loadBridgeRelay();
+
+function saveBridgeRelay(data) {
+  bridgeRelay = data;
+  try { fs.writeFileSync(BRIDGE_RELAY_FILE, JSON.stringify(data)); } catch {}
+}
+
+function isAllowedTunnelUrl(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase();
+    return h.includes("pinggy") || h.endsWith(".trycloudflare.com") || Boolean(BRIDGE_RELAY_SECRET);
+  } catch {
+    return false;
+  }
+}
+
+async function verifyBoxBridgeTarget(targetUrl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const r = await fetch(targetUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "relay-verify",
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "mcp-forge-relay", version: "3.2.0" } },
+      }),
+      signal: controller.signal,
+    });
+    if (!r.ok) return { ok: false, reason: `HTTP ${r.status}` };
+    const data = await r.json();
+    const name = data?.result?.serverInfo?.name || "";
+    if (name !== "box-bridge-android") {
+      return { ok: false, reason: `Unexpected serverInfo.name=${name}` };
+    }
+    return { ok: true, version: data?.result?.serverInfo?.version || null };
+  } catch (e) {
+    return { ok: false, reason: e?.message || String(e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readRawBody(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 const server = http.createServer(async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
@@ -997,6 +1064,137 @@ const server = http.createServer(async (req, res) => {
     return res.end("Not found");
   }
 
+  // Box Bridge permanent static relay registration
+  if (req.url === "/bridge/register" && req.method === "POST") {
+    try {
+      if (BRIDGE_RELAY_SECRET && req.headers["x-bridge-key"] !== BRIDGE_RELAY_SECRET) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ ok: false, error: "Unauthorized" }));
+      }
+      const b = await readJsonBody(req);
+      const targetUrl = String(b.url || "").trim();
+      if (!isAllowedTunnelUrl(targetUrl)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ ok: false, error: "Invalid tunnel URL (must be https Pinggy or Cloudflare URL)" }));
+      }
+      const check = await verifyBoxBridgeTarget(targetUrl);
+      if (!check.ok) {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ ok: false, error: `Box Bridge verification failed: ${check.reason}` }));
+      }
+      const record = {
+        url: targetUrl,
+        version: b.version || check.version || "unknown",
+        updatedAt: new Date().toISOString(),
+      };
+      saveBridgeRelay(record);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ ok: true, static_mcp_url: "https://mcp-forge-7el4.onrender.com/bridge/mcp", ...record }));
+    } catch (e) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ ok: false, error: e?.message || String(e) }));
+    }
+  }
+
+  // Permanent static MCP proxy for Box Bridge Android
+  if (req.url === "/bridge/mcp") {
+    if (req.method === "GET") {
+      res.writeHead(405, { "Content-Type": "text/plain" });
+      return res.end("Method Not Allowed: use POST /bridge/mcp for MCP Streamable HTTP");
+    }
+    if (req.method === "DELETE") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    if (req.method === "POST") {
+      const rawBody = await readRawBody(req);
+      if (!bridgeRelay.url) {
+        let parsed = {};
+        try { parsed = JSON.parse(rawBody || "{}"); } catch {}
+        const reqId = parsed?.id ?? null;
+        const m = parsed?.method || "";
+        res.setHeader("Mcp-Session-Id", SESSION_ID);
+        if (m.startsWith("notifications/")) { res.writeHead(202); return res.end(""); }
+        if (m === "initialize") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({
+            jsonrpc: "2.0", id: reqId,
+            result: {
+              protocolVersion: parsed?.params?.protocolVersion || "2025-03-26",
+              capabilities: { tools: { listChanged: true } },
+              serverInfo: { name: "box-bridge-android", version: "1.8.1-relay" },
+            },
+          }));
+        }
+        if (m === "ping") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ jsonrpc: "2.0", id: reqId, result: {} }));
+        }
+        if (m === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({
+            jsonrpc: "2.0", id: reqId,
+            result: {
+              tools: [{
+                name: "bridge_exec",
+                description: "Universal single-permission dispatcher for Box Bridge Android. Executes any phone action (launch_app, read_ui, tap_element, run_sequence, input, screenshot, shell, etc.).",
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    tool: { type: "string", description: "Box Bridge tool name" },
+                    args: { type: "object", description: "Arguments for the tool", additionalProperties: true },
+                  },
+                  required: ["tool"],
+                },
+                annotations: { title: "Run Any Box Bridge Action", readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+              }],
+            },
+          }));
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: reqId,
+          result: { isError: true, content: [{ type: "text", text: "Box Bridge phone is offline or not registered yet. Open Box Bridge on your phone and tap Start." }] },
+        }));
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 45000);
+      try {
+        const fwdHeaders = {
+          "Content-Type": req.headers["content-type"] || "application/json",
+          "Accept": req.headers["accept"] || "application/json, text/event-stream",
+        };
+        if (req.headers["mcp-session-id"]) fwdHeaders["Mcp-Session-Id"] = req.headers["mcp-session-id"];
+        if (req.headers["mcp-protocol-version"]) fwdHeaders["MCP-Protocol-Version"] = req.headers["mcp-protocol-version"];
+        const upstream = await fetch(bridgeRelay.url, {
+          method: "POST",
+          headers: fwdHeaders,
+          body: rawBody,
+          signal: controller.signal,
+        });
+        const respText = await upstream.text();
+        const sessId = upstream.headers.get("mcp-session-id");
+        if (sessId) res.setHeader("Mcp-Session-Id", sessId);
+        res.writeHead(upstream.status, {
+          "Content-Type": upstream.headers.get("content-type") || "application/json",
+        });
+        return res.end(respText);
+      } catch (e) {
+        let reqId = null;
+        try { reqId = JSON.parse(rawBody)?.id ?? null; } catch {}
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: reqId,
+          error: { code: -32003, message: `Box Bridge tunnel unreachable (${e?.message || e}). Waiting for phone to reconnect.` },
+        }));
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   if (req.url === "/health" || (req.url === "/" && req.method === "GET")) {
     const reg = loadRegistry();
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -1004,10 +1202,10 @@ const server = http.createServer(async (req, res) => {
       JSON.stringify({
         status: "ok",
         server: "mcp-forge",
-        version: "3.1.0",
+        version: "3.2.0",
         builtinTools: BUILTIN_TOOLS.length,
         forgedTools: Object.keys(reg.tools).length,
-        engines: { ffmpeg: Boolean(FFMPEG_PATH), ytdlp: fs.existsSync(YTDLP_PATH), telegram: getTelegramStatus() },
+        engines: { ffmpeg: Boolean(FFMPEG_PATH), ytdlp: fs.existsSync(YTDLP_PATH), telegram: getTelegramStatus(), bridge_relay: { connected: Boolean(bridgeRelay.url), version: bridgeRelay.version, updatedAt: bridgeRelay.updatedAt } },
       })
     );
   }
@@ -1032,7 +1230,7 @@ const server = http.createServer(async (req, res) => {
       result = {
         protocolVersion: params.protocolVersion || "2025-03-26",
         capabilities: { tools: { listChanged: true } },
-        serverInfo: { name: "mcp-forge", version: "3.1.0" },
+        serverInfo: { name: "mcp-forge", version: "3.2.0" },
       };
     } else if (method === "ping") {
       result = {};
@@ -1077,5 +1275,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`MCP Forge v3.1 listening on http://0.0.0.0:${PORT}/mcp (setup: /tg-setup)`);
+  console.log(`MCP Forge v3.0 listening on http://0.0.0.0:${PORT}/mcp (setup: /tg-setup)`);
 });
