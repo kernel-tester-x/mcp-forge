@@ -1,8 +1,8 @@
 {
   "name": "mcp-forge",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "type": "module",
-  "description": "MCP Forge v3.0 — All-in-One Cloud Super-MCP Server (Telegram MTProto + Web Fallback, Dense Video Inspector, Context7 Proxy, Deep Link Spider, Reddit/X/YouTube/GitHub Readers, Dynamic Tool Forging).",
+  "description": "MCP Forge v3.1 — All-in-One Cloud Super-MCP Server (Telegram MTProto + Web Fallback, Dense Video Inspector, Context7 Proxy, Deep Link Spider, Reddit/X/YouTube/GitHub Readers, Dynamic Tool Forging).",
   "scripts": {
     "postinstall": "node -e \"import('node:fs').then(async fs=>{fs.mkdirSync('bin',{recursive:true});try{const r=await fetch('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux',{redirect:'follow'});if(r.ok){fs.writeFileSync('bin/yt-dlp',Buffer.from(await r.arrayBuffer()));fs.chmodSync('bin/yt-dlp',0o755);console.log('yt-dlp_linux installed');}}catch(e){console.log('yt-dlp skip:',e.message);}})\"",
     "start": "node server.mjs"
