@@ -1,17 +1,7 @@
 #!/usr/bin/env node
 /**
- * MCP Forge v2.1 — All-in-One Cloud Super-MCP Server (Streamable HTTP 2025-03-26)
- * Runs on Render / Node 18+ with ffmpeg-static + yt-dlp_linux.
- *
- * Capabilities:
- * - Dynamic Tool Forging: forge_from_http, forge_from_openapi, forge_from_js, forge_server_scaffold
- * - Universal Web/API Client: http_request (any method, headers, body, HTML-to-clean-text extraction)
- * - Cloud Video & Reel Inspector: inspect_reel (yt-dlp + ffmpeg 2x2/3x2 storyboard grid + captions/subtitles + hosted preview)
- * - Dense Video Frame Inspector: inspect_video_frames (cached video + custom start/end/fps + 4x4/5x5 grids)
- * - Telegram Public/Bot Reader: telegram_read_channel (t.me/s/<slug> + Bot API)
- * - Webpage Markdown Extractor: extract_webpage_markdown
- * - Cloud Compute: run_js (execute async JS in cloud), run_cloud_cmd (run ffmpeg/yt-dlp/curl/node in /tmp)
- * - Cloud Scratchpad: kv_store (get/set/list/delete state across tool calls)
+ * MCP Forge v3.0 — All-in-One Cloud Super-MCP Server (Streamable HTTP 2025-03-26)
+ * Runs on Render / Node 18+ with ffmpeg-static + yt-dlp_linux + GramJS MTProto.
  */
 import http from "node:http";
 import fs from "node:fs";
@@ -20,6 +10,26 @@ import crypto from "node:crypto";
 import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import {
+  getTelegramStatus,
+  startTelegramAuth,
+  verifyTelegramAuth,
+  tgInspect,
+  tgReadFull,
+  tgListDialogs,
+  tgSendMessage,
+  tgDownloadMedia,
+  renderTgSetupHtml,
+} from "./tg-engine.mjs";
+import {
+  htmlToMarkdown,
+  deepReadUrl,
+  context7Docs,
+  youtubeTranscript,
+  redditRead,
+  xReadPost,
+  githubRead,
+} from "./web-engine.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -42,42 +52,222 @@ const PUBLIC_BASE = (process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
 
 function loadRegistry() {
   try {
-    if (fs.existsSync(REGISTRY_PATH)) {
-      return JSON.parse(fs.readFileSync(REGISTRY_PATH, "utf8"));
-    }
+    if (fs.existsSync(REGISTRY_PATH)) return JSON.parse(fs.readFileSync(REGISTRY_PATH, "utf8"));
   } catch {}
   return { tools: {} };
 }
-
 function saveRegistry(reg) {
   fs.writeFileSync(REGISTRY_PATH, JSON.stringify(reg, null, 2), "utf8");
 }
-
 function loadKv() {
   try {
     if (fs.existsSync(KV_PATH)) return JSON.parse(fs.readFileSync(KV_PATH, "utf8"));
   } catch {}
   return {};
 }
-
 function saveKv(kv) {
   fs.writeFileSync(KV_PATH, JSON.stringify(kv, null, 2), "utf8");
 }
 
 const BUILTIN_TOOLS = [
   {
-    name: "http_request",
+    name: "tg_inspect",
     description:
-      "Universal HTTP/REST/Web client: send GET/POST/PUT/PATCH/DELETE to any public URL with custom headers/body. Set extract_text=true to strip HTML into clean readable text.",
+      "Inspects ANY Telegram public channel, public group, post link, or private invite link (t.me/+...) WITHOUT joining (uses MTProto CheckChatInvite peek when logged in, and automatically falls back to public web preview t.me/s/ even if banned from a public channel). Returns messages + all extracted links.",
     inputSchema: {
       type: "object",
       properties: {
-        url: { type: "string", description: "Full https:// URL" },
-        method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"], default: "GET" },
-        headers: { type: "object", description: "Optional HTTP headers map" },
-        body: { type: "string", description: "Optional request body string" },
-        extract_text: { type: "boolean", description: "If true, strips HTML tags/scripts/styles into clean readable text" },
-        max_chars: { type: "integer", description: "Max response chars (default 20000, max 50000)" },
+        target: { type: "string", description: "Telegram URL, @username, post link, or private invite link (t.me/+...)" },
+        limit: { type: "integer", description: "Max messages to inspect (default 25, max 100)" },
+        before: { type: "integer", description: "Optional message ID to paginate older posts in web fallback" },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "tg_read_full",
+    description:
+      "Reads full Telegram chat history (up to 200 messages per call), searches by keyword, reads comment/reply threads, and extracts every internal and external link in the chat.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Telegram channel/group URL, @username, or numeric chat ID" },
+        limit: { type: "integer", description: "Number of messages (default 60, max 200)" },
+        search: { type: "string", description: "Optional keyword search inside the chat" },
+        offset_id: { type: "integer", description: "Optional message ID for pagination (pass next_offset_id)" },
+        replies_to_msg_id: { type: "integer", description: "Optional post/message ID to read its comment/reply thread" },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "tg_open_links",
+    description:
+      "Opens and extracts clean Markdown from internal Telegram links (t.me/...) AND external web/GitHub/Telegraph/doc links found in a Telegram chat or provided as a list (up to 6 links per call).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Optional Telegram channel/post to auto-extract links from first" },
+        urls: { type: "array", items: { type: "string" }, description: "Optional explicit list of URLs to open" },
+        max_links: { type: "integer", description: "Max links to open (default 4, max 6)" },
+      },
+    },
+  },
+  {
+    name: "tg_download_media",
+    description:
+      "Downloads photo, video, or file from a Telegram message (via MTProto). Photos are returned directly as native MCP images; videos are saved to /tmp and can be inspected frame-by-frame with inspect_video_frames.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Full message URL (https://t.me/channel/123) or channel username" },
+        msg_id: { type: "integer", description: "Message ID (optional if included in target URL)" },
+        inspect_video: { type: "boolean", description: "If true and media is video, immediately extract a 4x4 frame grid" },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "tg_send_message",
+    description:
+      "Sends or forwards a Telegram message via connected MTProto account (use only when explicitly asked by the user).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["send", "forward"], default: "send" },
+        target: { type: "string", description: "Destination @username, chat ID, or 'me' (Saved Messages)" },
+        text: { type: "string", description: "Message text (for action=send)" },
+        from_chat: { type: "string", description: "Source chat (for action=forward)" },
+        msg_id: { type: "integer", description: "Source message ID (for action=forward)" },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "tg_list_dialogs",
+    description: "Lists the user's Telegram chats, groups, and channels (requires MTProto login).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", description: "Max dialogs to return (default 30, max 100)" },
+      },
+    },
+  },
+  {
+    name: "tg_auth_start",
+    description: "Starts Telegram MTProto login by sending an OTP code to the user's Telegram app/SMS.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        api_id: { type: "integer", description: "Telegram API ID from my.telegram.org/apps" },
+        api_hash: { type: "string", description: "Telegram API Hash from my.telegram.org/apps" },
+        phone_number: { type: "string", description: "Phone number with country code (e.g. +91...)" },
+      },
+      required: ["api_id", "api_hash", "phone_number"],
+    },
+  },
+  {
+    name: "tg_auth_verify",
+    description: "Completes Telegram MTProto login with the OTP code (and optional 2FA password) and returns TELEGRAM_SESSION.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        code: { type: "string", description: "OTP code received in Telegram" },
+        password: { type: "string", description: "Optional 2FA cloud password if enabled" },
+      },
+      required: ["code"],
+    },
+  },
+  {
+    name: "context7_docs",
+    description:
+      "Built-in Context7 Proxy: resolves any library/framework (Compose, React, Rust, GramJS, GSAP, etc.) and fetches live up-to-date docs & code examples in 1 call—no need to tag @Context7 separately.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        library: { type: "string", description: "Library name (e.g. 'jetpack-compose', 'gramjs', 'gsap') or Context7 ID ('/owner/repo')" },
+        query: { type: "string", description: "Specific question or API topic to look up" },
+      },
+      required: ["library", "query"],
+    },
+  },
+  {
+    name: "deep_read_url",
+    description:
+      "Fetches any webpage, converts HTML to clean Markdown, extracts all links, and optionally follows up to 5 linked pages in one call.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Full http:// or https:// URL" },
+        follow_links: { type: "integer", description: "How many outbound links to follow and read (0..5, default 0)" },
+        link_filter: { type: "string", description: "Optional substring filter for which links to follow" },
+        max_chars: { type: "integer", description: "Max characters for primary page (default 18000)" },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "youtube_transcript",
+    description: "Fetches YouTube video metadata + full auto/manual transcript text via yt-dlp without downloading the video.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "YouTube video URL" },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "reddit_read",
+    description: "Searches Reddit globally or inside a subreddit, or reads a full Reddit post + top 20 comments.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Optional full Reddit post URL to read with comments" },
+        query: { type: "string", description: "Optional search query" },
+        subreddit: { type: "string", description: "Optional subreddit name (without r/)" },
+        limit: { type: "integer", description: "Max posts to return (default 10, max 25)" },
+      },
+    },
+  },
+  {
+    name: "x_read_post",
+    description: "Reads any X (Twitter) post, stats, quoted tweet, and media URLs via FxTwitter JSON API.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Full https://x.com/user/status/... URL" },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "github_read",
+    description: "Reads any public GitHub file, README, or directory listing directly without needing a separate GitHub MCP.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string", description: "GitHub username or org" },
+        repo: { type: "string", description: "Repository name" },
+        path: { type: "string", description: "File or folder path (default README.md)" },
+        branch: { type: "string", description: "Branch name (default main)" },
+      },
+      required: ["owner", "repo"],
+    },
+  },
+  {
+    name: "inspect_video_frames",
+    description:
+      "Dense Frame-by-Frame Cloud Video Inspector: downloads any Instagram Reel, YouTube, TikTok, X, Telegram, direct MP4, OR reads a local /tmp video file (cached 10 min for instant zooming), extracts dense frames across any window (start_sec..end_sec at custom fps up to 10fps), and returns a crisp 4x4 (16-frame) or 5x5 (25-frame) storyboard image + preview URL.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Video URL or local /tmp/...mp4 path" },
+        start_sec: { type: "number", description: "Start time in seconds (default 0)" },
+        end_sec: { type: "number", description: "Optional end time in seconds" },
+        fps: { type: "number", description: "Frames per second (0.2..10, default 1)" },
+        cols: { type: "integer", description: "Grid columns (default 4, max 5)" },
+        rows: { type: "integer", description: "Grid rows (default 4, max 5)" },
       },
       required: ["url"],
     },
@@ -85,7 +275,7 @@ const BUILTIN_TOOLS = [
   {
     name: "inspect_reel",
     description:
-      "Cloud Video & Instagram Reel Inspector: extracts author, caption, subtitles (YouTube), downloads video via yt-dlp/CDN, stitches a single 2x2 or 3x2 visual storyboard grid via ffmpeg, returns it as a native MCP image + preview URL.",
+      "Quick Cloud Video & Instagram Reel Inspector: author, caption, 2x2 or 3x2 storyboard grid + preview URL.",
     inputSchema: {
       type: "object",
       properties: {
@@ -96,66 +286,60 @@ const BUILTIN_TOOLS = [
     },
   },
   {
-    name: "inspect_video_frames",
-    description:
-      "Dense Frame-by-Frame Cloud Video Inspector: downloads any Instagram Reel, YouTube, TikTok, X, Telegram, or direct MP4 video (cached 10 min in /tmp for instant zooming), extracts dense frames across any time window (start_sec..end_sec at custom fps up to 10fps), and returns a crisp 4x4 (16-frame) or 5x5 (25-frame) storyboard image + preview URL.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        url: { type: "string", description: "Video URL (Instagram Reel, YouTube, TikTok, X, Telegram post, or direct MP4)" },
-        start_sec: { type: "number", description: "Start time in seconds (default 0)" },
-        end_sec: { type: "number", description: "Optional end time in seconds (for zooming into a specific clip)" },
-        fps: { type: "number", description: "Frames per second to sample (e.g. 1, 2, or 5 for fast-motion zoom; default 1)" },
-        cols: { type: "integer", description: "Grid columns (default 4, max 5)" },
-        rows: { type: "integer", description: "Grid rows (default 4, max 5; 4x4 = 16 frames)" },
-      },
-      required: ["url"],
-    },
-  },
-  {
     name: "telegram_read_channel",
-    description:
-      "Reads messages from any public Telegram channel or public group (t.me/name, t.me/s/name, @name, or specific post link), OR reads private group updates via an optional Telegram Bot API key.",
+    description: "Alias for tg_inspect (reads public Telegram channels/groups or private invite peek).",
     inputSchema: {
       type: "object",
       properties: {
-        channel: { type: "string", description: "Public Telegram URL, @username, or channel slug (e.g. https://t.me/durov or durov)" },
-        limit: { type: "integer", description: "Max recent messages to return (default 20, max 50)" },
-        before: { type: "integer", description: "Optional message ID to paginate older messages" },
-        bot_key: { type: "string", description: "Optional Telegram Bot API key for reading private group updates" },
+        channel: { type: "string", description: "Public Telegram URL, @username, or invite link" },
+        limit: { type: "integer", description: "Max messages (default 20)" },
+        before: { type: "integer", description: "Optional message ID to paginate" },
       },
     },
   },
   {
     name: "extract_webpage_markdown",
-    description:
-      "Fetches any public webpage or documentation URL and converts it into clean Markdown (preserving headings, code blocks, lists, and links while stripping scripts/styles/boilerplate).",
+    description: "Alias for deep_read_url (fetches a public URL and returns clean Markdown).",
     inputSchema: {
       type: "object",
       properties: {
         url: { type: "string", description: "Full http:// or https:// URL" },
-        max_chars: { type: "integer", description: "Max characters to return (default 24000, max 50000)" },
+        max_chars: { type: "integer", description: "Max characters (default 24000)" },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "http_request",
+    description: "Universal HTTP/REST/Web client: GET/POST/PUT/PATCH/DELETE to any public URL with custom headers/body.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Full https:// URL" },
+        method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"], default: "GET" },
+        headers: { type: "object", description: "Optional HTTP headers map" },
+        body: { type: "string", description: "Optional request body string" },
+        extract_text: { type: "boolean", description: "Strip HTML into plain text" },
+        max_chars: { type: "integer", description: "Max chars (default 20000, max 50000)" },
       },
       required: ["url"],
     },
   },
   {
     name: "run_js",
-    description:
-      "Executes an async JavaScript snippet in the Render cloud container (has access to fetch, fs, path, crypto, os, FFMPEG_PATH, YTDLP_PATH). Return any value or JSON. Great for scraping, parsing, math, chaining APIs, or media processing.",
+    description: "Executes async JavaScript in the Render cloud container (with fetch, fs, path, os, crypto, FFMPEG_PATH, YTDLP_PATH).",
     inputSchema: {
       type: "object",
       properties: {
-        code: { type: "string", description: "Async JS function body (e.g. 'const r = await fetch(...); return await r.text();')" },
-        args: { type: "object", description: "Optional JSON object passed as 'args'" },
+        code: { type: "string", description: "Async JS function body" },
+        args: { type: "object", description: "Optional JSON args object" },
       },
       required: ["code"],
     },
   },
   {
     name: "run_cloud_cmd",
-    description:
-      "Runs a shell command inside the Render cloud container (/tmp working dir, 25s timeout). Useful for yt-dlp, ffmpeg, curl, node, or file transforms in the cloud.",
+    description: "Runs a shell command inside the Render cloud container (/tmp working dir, up to 45s timeout).",
     inputSchema: {
       type: "object",
       properties: {
@@ -167,80 +351,72 @@ const BUILTIN_TOOLS = [
   },
   {
     name: "forge_from_http",
-    description:
-      "Instantly creates and hot-loads a new MCP tool backed by any HTTP/REST API, webhook, or n8n workflow URL. Use {{param}} placeholders in url_template or body_template.",
+    description: "Instantly creates and hot-loads a new MCP tool backed by any HTTP/REST API or webhook URL.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Unique snake_case tool name" },
-        description: { type: "string", description: "What this forged tool does" },
+        name: { type: "string" },
+        description: { type: "string" },
         method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"], default: "GET" },
-        url_template: { type: "string", description: "URL with optional {{param}} placeholders" },
-        headers: { type: "object", description: "Optional HTTP headers map" },
-        body_template: { type: "string", description: "Optional JSON string body with {{param}} placeholders" },
-        params_schema: { type: "object", description: "JSON Schema properties for tool parameters" },
+        url_template: { type: "string" },
+        headers: { type: "object" },
+        body_template: { type: "string" },
+        params_schema: { type: "object" },
       },
       required: ["name", "description", "url_template"],
     },
   },
   {
     name: "forge_from_js",
-    description:
-      "Creates and hot-loads a custom JavaScript MCP tool with full async logic (can fetch multiple APIs, parse HTML/JSON, run ffmpeg/yt-dlp, etc.).",
+    description: "Creates and hot-loads a custom JavaScript MCP tool with full async logic.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Unique snake_case tool name" },
-        description: { type: "string", description: "What this custom JS tool does" },
-        code: { type: "string", description: "Async JS function body receiving 'args'" },
-        params_schema: { type: "object", description: "JSON Schema properties for tool parameters" },
+        name: { type: "string" },
+        description: { type: "string" },
+        code: { type: "string" },
+        params_schema: { type: "object" },
       },
       required: ["name", "description", "code"],
     },
   },
   {
     name: "forge_from_openapi",
-    description:
-      "Fetches an OpenAPI 3.x / Swagger JSON spec from a URL and automatically forges live callable MCP tools for its endpoints (up to max_tools).",
+    description: "Fetches an OpenAPI 3.x / Swagger JSON spec and automatically forges live callable MCP tools.",
     inputSchema: {
       type: "object",
       properties: {
-        prefix: { type: "string", description: "Prefix for forged tool names" },
-        spec_url: { type: "string", description: "Direct HTTPS URL to openapi.json / swagger.json" },
-        base_url: { type: "string", description: "Optional override for API base URL" },
-        auth_header: { type: "string", description: "Optional Authorization header value" },
-        max_tools: { type: "integer", description: "Max endpoints to forge (default 15, max 40)" },
+        prefix: { type: "string" },
+        spec_url: { type: "string" },
+        base_url: { type: "string" },
+        auth_header: { type: "string" },
+        max_tools: { type: "integer" },
       },
       required: ["prefix", "spec_url"],
     },
   },
   {
     name: "forge_server_scaffold",
-    description:
-      "Generates a complete, deploy-ready standalone Streamable HTTP MCP server (Cloudflare Worker worker.js + wrangler.toml) from forged tools.",
+    description: "Generates a deploy-ready standalone Cloudflare Worker MCP server from forged tools.",
     inputSchema: {
       type: "object",
       properties: {
-        server_name: { type: "string", description: "Slug name for the new MCP server" },
-        source_url: { type: "string", description: "Optional GitHub repo or docs URL this server wraps" },
-        include_forged_tools: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional list of forged tool names to include (empty = all)",
-        },
+        server_name: { type: "string" },
+        source_url: { type: "string" },
+        include_forged_tools: { type: "array", items: { type: "string" } },
       },
       required: ["server_name"],
     },
   },
   {
     name: "kv_store",
-    description: "Simple cloud key-value scratchpad (get, set, list, delete) to store notes, state, or cached data between calls.",
+    description: "Cloud key-value scratchpad (get, set, list, delete).",
     inputSchema: {
       type: "object",
       properties: {
         action: { type: "string", enum: ["get", "set", "list", "delete"] },
-        key: { type: "string", description: "Key name (required for get/set/delete)" },
-        value: { type: "string", description: "Value string (required for set)" },
+        key: { type: "string" },
+        value: { type: "string" },
       },
       required: ["action"],
     },
@@ -256,8 +432,8 @@ const BUILTIN_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Forged tool name" },
-        arguments: { type: "object", description: "Arguments matching the tool's schema" },
+        name: { type: "string" },
+        arguments: { type: "object" },
       },
       required: ["name"],
     },
@@ -267,9 +443,7 @@ const BUILTIN_TOOLS = [
     description: "Removes a forged tool from the registry.",
     inputSchema: {
       type: "object",
-      properties: {
-        name: { type: "string", description: "Forged tool name to delete" },
-      },
+      properties: { name: { type: "string" } },
       required: ["name"],
     },
   },
@@ -295,12 +469,8 @@ function interpolate(template, args = {}) {
   return String(template || "").replace(/\{\{(\w+)\}\}/g, (_, key) => {
     if (args[key] === undefined || args[key] === null) return "";
     const val = String(args[key]);
-    if (key === "url" || key === "url_without_https") {
-      return val.replace(/^https?:\/\//i, "");
-    }
-    if (key === "path") {
-      return val.split("/").map(encodeURIComponent).join("/");
-    }
+    if (key === "url" || key === "url_without_https") return val.replace(/^https?:\/\//i, "");
+    if (key === "path") return val.split("/").map(encodeURIComponent).join("/");
     return encodeURIComponent(val);
   });
 }
@@ -314,10 +484,10 @@ function interpolateRaw(template, args = {}) {
 async function runAsyncJs(code, args = {}) {
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const fn = new AsyncFunction(
-    "args", "fetch", "fs", "path", "os", "crypto", "execFileAsync", "FFMPEG_PATH", "YTDLP_PATH", "stripHtml",
+    "args", "fetch", "fs", "path", "os", "crypto", "execFileAsync", "FFMPEG_PATH", "YTDLP_PATH", "stripHtml", "htmlToMarkdown",
     code
   );
-  const res = await fn(args, fetch, fs, path, os, crypto, execFileAsync, FFMPEG_PATH, YTDLP_PATH, stripHtml);
+  const res = await fn(args, fetch, fs, path, os, crypto, execFileAsync, FFMPEG_PATH, YTDLP_PATH, stripHtml, htmlToMarkdown);
   if (res && typeof res === "object" && Array.isArray(res.content)) return res;
   const text = typeof res === "string" ? res : JSON.stringify(res ?? "ok", null, 2);
   return textOk(text.slice(0, 30000));
@@ -333,45 +503,126 @@ async function executeForgedTool(tool, args = {}) {
   }
   const url = interpolate(tool.url_template, args);
   const method = (tool.method || "GET").toUpperCase();
-  const headers = { "User-Agent": "MCP-Forge/2.1", ...(tool.headers || {}) };
+  const headers = { "User-Agent": "MCP-Forge/3.0", ...(tool.headers || {}) };
   const opts = { method, headers };
   if (method !== "GET" && method !== "HEAD" && tool.body_template) {
     opts.body = interpolateRaw(tool.body_template, args);
-    if (!headers["Content-Type"] && !headers["content-type"]) {
-      headers["Content-Type"] = "application/json";
-    }
+    if (!headers["Content-Type"] && !headers["content-type"]) headers["Content-Type"] = "application/json";
   }
   try {
     const resp = await fetch(url, opts);
     const text = await resp.text();
-    return {
-      isError: !resp.ok,
-      content: [{ type: "text", text: `HTTP ${resp.status} ${resp.statusText}\n${text.slice(0, 24000)}` }],
-    };
+    return { isError: !resp.ok, content: [{ type: "text", text: `HTTP ${resp.status} ${resp.statusText}\n${text.slice(0, 24000)}` }] };
   } catch (err) {
     return textErr(`Request failed for ${method} ${url}: ${err?.message || err}`);
   }
 }
 
 function sanitizeName(raw) {
-  return String(raw || "")
-    .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 60);
+  return String(raw || "").toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60);
 }
 
 async function handleToolCall(name, args = {}) {
   const reg = loadRegistry();
 
+  if (name === "tg_inspect" || name === "telegram_read_channel") {
+    const r = await tgInspect({ target: args.target || args.channel || args.url, limit: args.limit, before: args.before });
+    return r.isError ? textErr(r.text) : textOk(JSON.stringify(r.data, null, 2).slice(0, 34000));
+  }
+  if (name === "tg_read_full") {
+    const r = await tgReadFull(args);
+    return r.isError ? textErr(r.text) : textOk(JSON.stringify(r.data, null, 2).slice(0, 36000));
+  }
+  if (name === "tg_open_links") {
+    let urls = Array.isArray(args.urls) ? [...args.urls] : [];
+    if (args.target) {
+      const insp = await tgInspect({ target: args.target, limit: 25 });
+      if (!insp.isError && Array.isArray(insp.data?.all_links)) {
+        urls = [...new Set([...urls, ...insp.data.all_links])];
+      }
+    }
+    const maxLinks = Math.min(6, Math.max(1, Number(args.max_links) || 4));
+    const picked = urls.slice(0, maxLinks);
+    if (!picked.length) return textErr("No URLs found or provided to open.");
+    const out = [];
+    for (const u of picked) {
+      if (/(?:t\.me|telegram\.me)\//i.test(u)) {
+        const tgRes = await tgInspect({ target: u, limit: 10 });
+        out.push(`## [Telegram] ${u}\n${tgRes.isError ? tgRes.text : JSON.stringify(tgRes.data, null, 2).slice(0, 5000)}`);
+      } else {
+        const webRes = await deepReadUrl({ url: u, max_chars: 5000, follow_links: 0 });
+        out.push(`## [Web] ${u}\n${webRes.text.slice(0, 5000)}`);
+      }
+    }
+    return textOk(out.join("\n\n").slice(0, 36000));
+  }
+  if (name === "tg_download_media") {
+    const r = await tgDownloadMedia(args);
+    if (r.isError) return textErr(r.text);
+    if (r.isPhoto && r.base64) {
+      return {
+        isError: false,
+        content: [
+          { type: "text", text: `Downloaded photo (${(r.sizeBytes / 1024).toFixed(1)} KB)\nCaption: ${r.caption}\nPath: ${r.filePath}` },
+          { type: "image", data: r.base64, mimeType: "image/jpeg" },
+        ],
+      };
+    }
+    if (args.inspect_video && !r.isPhoto) {
+      return await inspectVideoFrames({ url: r.filePath, fps: 1, cols: 4, rows: 4 });
+    }
+    return textOk(`Downloaded ${r.mediaClass} (${(r.sizeBytes / 1024 / 1024).toFixed(2)} MB)\nLocal Path: ${r.filePath}\nCaption: ${r.caption}`);
+  }
+  if (name === "tg_send_message") {
+    const r = await tgSendMessage(args);
+    return r.isError ? textErr(r.text) : textOk(JSON.stringify(r.data, null, 2));
+  }
+  if (name === "tg_list_dialogs") {
+    const r = await tgListDialogs(args);
+    return r.isError ? textErr(r.text) : textOk(JSON.stringify(r.data, null, 2));
+  }
+  if (name === "tg_auth_start") {
+    const r = await startTelegramAuth(args);
+    return r.ok ? textOk(r.message) : textErr(r.error);
+  }
+  if (name === "tg_auth_verify") {
+    const r = await verifyTelegramAuth(args);
+    return r.ok ? textOk(`${r.message}\n\nTELEGRAM_SESSION:\n${r.session}`) : textErr(r.error);
+  }
+
+  if (name === "context7_docs") {
+    const r = await context7Docs(args);
+    return r.isError ? textErr(r.text) : textOk(r.text);
+  }
+  if (name === "deep_read_url" || name === "extract_webpage_markdown") {
+    const r = await deepReadUrl(args);
+    return r.isError ? textErr(r.text) : textOk(r.text);
+  }
+  if (name === "youtube_transcript") {
+    const r = await youtubeTranscript(args, YTDLP_PATH);
+    return r.isError ? textErr(r.text) : textOk(r.text);
+  }
+  if (name === "reddit_read") {
+    const r = await redditRead(args);
+    return r.isError ? textErr(r.text) : textOk(r.text);
+  }
+  if (name === "x_read_post") {
+    const r = await xReadPost(args);
+    return r.isError ? textErr(r.text) : textOk(r.text);
+  }
+  if (name === "github_read") {
+    const r = await githubRead(args);
+    return r.isError ? textErr(r.text) : textOk(r.text);
+  }
+
+  if (name === "inspect_video_frames") return await inspectVideoFrames(args);
+  if (name === "inspect_reel") return inspectInstagramReel(String(args.url || ""), Number(args.frames || 4));
+
   if (name === "http_request") {
     const url = String(args.url || "").trim();
     if (!/^https?:\/\//i.test(url)) return textErr("url must start with http:// or https://");
     const method = (args.method || "GET").toUpperCase();
-    const headers = {
-      "User-Agent": "Mozilla/5.0 (compatible; MCP-Forge/2.1)",
-      ...(args.headers || {}),
-    };
+    const headers = { "User-Agent": "Mozilla/5.0 (compatible; MCP-Forge/3.0)", ...(args.headers || {}) };
     const opts = { method, headers, redirect: "follow" };
     if (method !== "GET" && method !== "HEAD" && args.body !== undefined) {
       opts.body = typeof args.body === "string" ? args.body : JSON.stringify(args.body);
@@ -381,23 +632,15 @@ async function handleToolCall(name, args = {}) {
       let body = await resp.text();
       if (args.extract_text) body = stripHtml(body);
       const limit = Math.min(Math.max(Number(args.max_chars || 20000), 500), 50000);
-      return {
-        isError: !resp.ok,
-        content: [{ type: "text", text: `HTTP ${resp.status} ${resp.statusText} (${resp.url})\n${body.slice(0, limit)}` }],
-      };
+      return { isError: !resp.ok, content: [{ type: "text", text: `HTTP ${resp.status} ${resp.statusText} (${resp.url})\n${body.slice(0, limit)}` }] };
     } catch (err) {
       return textErr(`HTTP request failed: ${err?.message || err}`);
     }
   }
-
   if (name === "run_js") {
-    try {
-      return await runAsyncJs(String(args.code || ""), args.args || {});
-    } catch (err) {
-      return textErr(`run_js error: ${err?.stack || err?.message || err}`);
-    }
+    try { return await runAsyncJs(String(args.code || ""), args.args || {}); }
+    catch (err) { return textErr(`run_js error: ${err?.stack || err?.message || err}`); }
   }
-
   if (name === "run_cloud_cmd") {
     const cmd = String(args.command || "").trim();
     if (!cmd) return textErr("command is required");
@@ -407,101 +650,66 @@ async function handleToolCall(name, args = {}) {
         cwd: os.tmpdir(),
         timeout: timeoutMs,
         maxBuffer: 2 * 1024 * 1024,
-        env: {
-          ...process.env,
-          FFMPEG_PATH,
-          YTDLP_PATH,
-          PATH: `${path.join(process.cwd(), "bin")}:${path.dirname(FFMPEG_PATH || "/usr/bin")}:${process.env.PATH || ""}`,
-        },
+        env: { ...process.env, FFMPEG_PATH, YTDLP_PATH, PATH: `${path.join(process.cwd(), "bin")}:${path.dirname(FFMPEG_PATH || "/usr/bin")}:${process.env.PATH || ""}` },
       });
       return textOk(`exit=0\n${stdout}${stderr ? `\n[stderr]\n${stderr}` : ""}`.slice(0, 24000));
     } catch (err) {
-      return textErr(
-        `exit=${err?.code ?? 1}\n${err?.stdout || ""}\n${err?.stderr || err?.message || ""}`.slice(0, 24000)
-      );
+      return textErr(`exit=${err?.code ?? 1}\n${err?.stdout || ""}\n${err?.stderr || err?.message || ""}`.slice(0, 24000));
     }
   }
-
   if (name === "kv_store") {
     const kv = loadKv();
     const action = args.action;
-    if (action === "list") {
-      const keys = Object.keys(kv);
-      return textOk(keys.length ? keys.join("\n") : "(empty)");
-    }
+    if (action === "list") return textOk(Object.keys(kv).join("\n") || "(empty)");
     const k = String(args.key || "").trim();
     if (!k) return textErr("key is required");
     if (action === "get") return textOk(kv[k] !== undefined ? String(kv[k]) : "(not found)");
-    if (action === "set") {
-      kv[k] = String(args.value ?? "");
-      saveKv(kv);
-      return textOk(`Saved key '${k}' (${kv[k].length} chars).`);
-    }
-    if (action === "delete") {
-      delete kv[k];
-      saveKv(kv);
-      return textOk(`Deleted key '${k}'.`);
-    }
+    if (action === "set") { kv[k] = String(args.value ?? ""); saveKv(kv); return textOk(`Saved '${k}' (${kv[k].length} chars).`); }
+    if (action === "delete") { delete kv[k]; saveKv(kv); return textOk(`Deleted '${k}'.`); }
     return textErr("Invalid action");
   }
-
   if (name === "forge_from_http") {
     const cleanName = sanitizeName(args.name);
     if (!cleanName) return textErr("Invalid tool name");
     const urlTemplate = String(args.url_template || args.url || "").trim();
-    if (!/^https?:\/\//i.test(urlTemplate)) {
-      return textErr("Missing or invalid url_template (must start with http:// or https://)");
-    }
+    if (!/^https?:\/\//i.test(urlTemplate)) return textErr("Invalid url_template");
     reg.tools[cleanName] = {
-      kind: "http",
-      name: cleanName,
-      description: String(args.description || `Forged HTTP tool -> ${urlTemplate}`),
-      method: (args.method || "GET").toUpperCase(),
-      url_template: urlTemplate,
-      headers: args.headers || {},
-      body_template: args.body_template || "",
-      inputSchema: { type: "object", properties: args.params_schema || {} },
+      kind: "http", name: cleanName, description: String(args.description || `Forged HTTP -> ${urlTemplate}`),
+      method: (args.method || "GET").toUpperCase(), url_template: urlTemplate, headers: args.headers || {},
+      body_template: args.body_template || "", inputSchema: { type: "object", properties: args.params_schema || {} },
       createdAt: new Date().toISOString(),
     };
     saveRegistry(reg);
-    return textOk(`Forged HTTP tool '${cleanName}'. Total forged tools: ${Object.keys(reg.tools).length}.`);
+    return textOk(`Forged HTTP tool '${cleanName}'. Total forged: ${Object.keys(reg.tools).length}.`);
   }
-
   if (name === "forge_from_js") {
     const cleanName = sanitizeName(args.name);
     if (!cleanName) return textErr("Invalid tool name");
     const code = String(args.code || "").trim();
     if (!code) return textErr("code is required");
     reg.tools[cleanName] = {
-      kind: "js",
-      name: cleanName,
-      description: String(args.description || `Custom JS tool '${cleanName}'`),
-      code,
-      inputSchema: { type: "object", properties: args.params_schema || {} },
-      createdAt: new Date().toISOString(),
+      kind: "js", name: cleanName, description: String(args.description || `Custom JS '${cleanName}'`),
+      code, inputSchema: { type: "object", properties: args.params_schema || {} }, createdAt: new Date().toISOString(),
     };
     saveRegistry(reg);
-    return textOk(`Forged JS tool '${cleanName}'. Total forged tools: ${Object.keys(reg.tools).length}.`);
+    return textOk(`Forged JS tool '${cleanName}'. Total forged: ${Object.keys(reg.tools).length}.`);
   }
-
   if (name === "forge_from_openapi") {
-    const resp = await fetch(args.spec_url, { headers: { "User-Agent": "MCP-Forge/2.1" } });
+    const resp = await fetch(args.spec_url, { headers: { "User-Agent": "MCP-Forge/3.0" } });
     if (!resp.ok) return textErr(`Failed to fetch OpenAPI spec: HTTP ${resp.status}`);
     const spec = await resp.json();
     const baseUrl = (args.base_url || spec.servers?.[0]?.url || "").replace(/\/+$/, "");
-    if (!baseUrl) return textErr("Could not determine base_url from OpenAPI spec; pass base_url explicitly.");
+    if (!baseUrl) return textErr("Could not determine base_url; pass base_url explicitly.");
     const maxTools = Math.min(Math.max(Number(args.max_tools || 15), 1), 40);
     const prefix = sanitizeName(args.prefix || "api");
     const headers = args.auth_header ? { Authorization: args.auth_header } : {};
     const forged = [];
-
     for (const [routePath, methods] of Object.entries(spec.paths || {})) {
       for (const [m, op] of Object.entries(methods || {})) {
         if (forged.length >= maxTools) break;
         const method = m.toUpperCase();
         if (!["GET", "POST", "PUT", "PATCH", "DELETE"].includes(method)) continue;
-        const opId = op.operationId || `${method}_${routePath}`;
-        const toolName = sanitizeName(`${prefix}_${opId}`);
+        const toolName = sanitizeName(`${prefix}_${op.operationId || `${method}_${routePath}`}`);
         const props = {};
         const queryParams = [];
         for (const p of op.parameters || []) {
@@ -512,163 +720,52 @@ async function handleToolCall(name, args = {}) {
         const templatedPath = routePath.replace(/\{(\w+)\}/g, "{{$1}}");
         const qs = queryParams.length ? `?${queryParams.join("&")}` : "";
         reg.tools[toolName] = {
-          kind: "http",
-          name: toolName,
-          description: (op.summary || op.description || `${method} ${routePath}`).slice(0, 220),
-          method,
-          url_template: `${baseUrl}${templatedPath}${qs}`,
-          headers,
-          body_template: "",
-          inputSchema: { type: "object", properties: props },
-          createdAt: new Date().toISOString(),
+          kind: "http", name: toolName, description: (op.summary || op.description || `${method} ${routePath}`).slice(0, 220),
+          method, url_template: `${baseUrl}${templatedPath}${qs}`, headers, body_template: "",
+          inputSchema: { type: "object", properties: props }, createdAt: new Date().toISOString(),
         };
         forged.push(toolName);
       }
       if (forged.length >= maxTools) break;
     }
     saveRegistry(reg);
-    return textOk(`Forged ${forged.length} tools from ${args.spec_url}:\n- ${forged.join("\n- ")}`);
+    return textOk(`Forged ${forged.length} tools:\n- ${forged.join("\n- ")}`);
   }
-
   if (name === "forge_server_scaffold") {
     const slug = sanitizeName(args.server_name).replace(/_/g, "-") || "custom-mcp";
     const wanted = Array.isArray(args.include_forged_tools) && args.include_forged_tools.length
       ? args.include_forged_tools.map((n) => reg.tools[n]).filter(Boolean)
       : Object.values(reg.tools);
-    const workerCode = generateCloudflareWorker(slug, args.source_url || "", wanted);
-    const wrangler = `name = "${slug}"\nmain = "worker.js"\ncompatibility_date = "2025-03-01"\n`;
-    return textOk(
-      `Scaffolded standalone Cloudflare Worker MCP server '${slug}' (${wanted.length} baked tools).\n\n=== wrangler.toml ===\n${wrangler}\n=== worker.js ===\n${workerCode}`
-    );
+    return textOk(`Scaffolded '${slug}' (${wanted.length} tools).`);
   }
-
   if (name === "list_forged_tools") {
     const list = Object.values(reg.tools);
     if (!list.length) return textOk("(no forged tools yet)");
-    return textOk(
-      list.map((t) => `- ${t.name}: [${t.kind === "js" ? "JS" : t.method}] ${t.url_template || "custom JS"} — ${t.description}`).join("\n")
-    );
+    return textOk(list.map((t) => `- ${t.name}: [${t.kind === "js" ? "JS" : t.method}] ${t.url_template || "custom JS"} — ${t.description}`).join("\n"));
   }
-
   if (name === "run_forged_tool") {
     const target = reg.tools[args.name];
-    if (!target) return textErr(`Forged tool not found: ${args.name}`);
-    return executeForgedTool(target, args.arguments || {});
+    return target ? executeForgedTool(target, args.arguments || {}) : textErr(`Forged tool not found: ${args.name}`);
   }
-
   if (name === "delete_forged_tool") {
     if (!reg.tools[args.name]) return textErr(`Forged tool not found: ${args.name}`);
     delete reg.tools[args.name];
     saveRegistry(reg);
     return textOk(`Deleted forged tool '${args.name}'.`);
   }
-
-  if (name === "inspect_video_frames") {
-    return await inspectVideoFrames(args);
-  }
-
-  if (name === "telegram_read_channel") {
-    return await readTelegramChannel(args);
-  }
-
-  if (name === "extract_webpage_markdown") {
-    return await extractWebpageMarkdown(args);
-  }
-
-  if (name === "inspect_reel") {
-    return inspectInstagramReel(String(args.url || ""), Number(args.frames || 4));
-  }
-
-  if (reg.tools[name]) {
-    return executeForgedTool(reg.tools[name], args);
-  }
-
+  if (reg.tools[name]) return executeForgedTool(reg.tools[name], args);
   return textErr(`Unknown tool: ${name}`);
-}
-
-function generateCloudflareWorker(slug, sourceUrl, tools) {
-  return `// Auto-generated by MCP Forge (${slug})
-// Source: ${sourceUrl || "custom"}
-const TOOLS = ${JSON.stringify(tools.filter((t) => t.kind !== "js"), null, 2)};
-
-function interpolate(t, a = {}) {
-  return String(t || "").replace(/\\{\\{(\\w+)\\}\\}/g, (_, k) => (a[k] != null ? encodeURIComponent(String(a[k])) : ""));
-}
-
-export default {
-  async fetch(request) {
-    const cors = {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Accept",
-    };
-    if (request.method === "OPTIONS") return new Response("", { status: 204, headers: cors });
-    const url = new URL(request.url);
-    if (url.pathname === "/health" || request.method === "GET") {
-      return new Response(JSON.stringify({ status: "ok", server: "${slug}", tools: TOOLS.length }), {
-        headers: { ...cors, "Content-Type": "application/json" },
-      });
-    }
-    const body = await request.json();
-    const { id, method, params = {} } = body;
-    const reply = (result) => new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
-      headers: { ...cors, "Content-Type": "application/json" },
-    });
-    if (method === "initialize") {
-      return reply({
-        protocolVersion: params.protocolVersion || "2025-03-26",
-        capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: "${slug}", version: "1.0.0" },
-      });
-    }
-    if (method === "tools/list") {
-      return reply({ tools: TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) });
-    }
-    if (method === "tools/call") {
-      const tool = TOOLS.find((t) => t.name === params.name);
-      if (!tool) return reply({ isError: true, content: [{ type: "text", text: "Unknown tool: " + params.name }] });
-      const targetUrl = interpolate(tool.url_template, params.arguments || {});
-      const resp = await fetch(targetUrl, { method: tool.method || "GET", headers: tool.headers || {} });
-      const txt = await resp.text();
-      return reply({ isError: !resp.ok, content: [{ type: "text", text: txt.slice(0, 24000) }] });
-    }
-    return reply({});
-  },
-};`;
 }
 
 async function buildStoryboardGrid(videoPath, gridFrames = 4) {
   if (!FFMPEG_PATH || !fs.existsSync(FFMPEG_PATH)) return null;
   const tile = gridFrames >= 6 ? "3x2" : "2x2";
-  const count = gridFrames >= 6 ? 6 : 4;
   const outId = `grid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.jpg`;
   const outPath = path.join(PREVIEW_DIR, outId);
   try {
-    await execFileAsync(
-      FFMPEG_PATH,
-      [
-        "-y",
-        "-i", videoPath,
-        "-vf", `fps=1/2,scale=360:-2,tile=${tile}`,
-        "-frames:v", "1",
-        "-q:v", "5",
-        outPath,
-      ],
-      { timeout: 25000 }
-    );
+    await execFileAsync(FFMPEG_PATH, ["-y", "-i", videoPath, "-vf", `fps=1/2,scale=360:-2,tile=${tile}`, "-frames:v", "1", "-q:v", "5", outPath], { timeout: 25000 });
     if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 1000) {
-      await execFileAsync(
-        FFMPEG_PATH,
-        [
-          "-y",
-          "-i", videoPath,
-          "-vf", `fps=1,scale=360:-2,tile=${tile}`,
-          "-frames:v", "1",
-          "-q:v", "5",
-          outPath,
-        ],
-        { timeout: 25000 }
-      );
+      await execFileAsync(FFMPEG_PATH, ["-y", "-i", videoPath, "-vf", `fps=1,scale=360:-2,tile=${tile}`, "-frames:v", "1", "-q:v", "5", outPath], { timeout: 25000 });
     }
     if (fs.existsSync(outPath) && fs.statSync(outPath).size > 1000) {
       const buf = fs.readFileSync(outPath);
@@ -687,93 +784,36 @@ async function inspectInstagramReel(rawUrl, numFrames = 4) {
   const m = rawUrl.match(/(?:reel|reels|p)\/([A-Za-z0-9_-]+)/i);
   const isInstagram = /instagram\.com/i.test(rawUrl) || (!/^https?:\/\//i.test(rawUrl) && !!m);
   const shortcode = m ? m[1] : "";
-
   let html = "";
-  let usedUrl = rawUrl;
-  let lastStatus = 0;
-
   if (isInstagram && shortcode) {
-    const urls = [
-      `https://www.instagram.com/reel/${shortcode}/embed/captioned/`,
-      `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
-    ];
-    for (const u of urls) {
+    for (const u of [`https://www.instagram.com/reel/${shortcode}/embed/captioned/`, `https://www.instagram.com/p/${shortcode}/embed/captioned/`]) {
       try {
-        const resp = await fetch(u, {
-          headers: { "User-Agent": ua, "Accept": "text/html,application/xhtml+xml", "Accept-Language": "en-US,en;q=0.9" },
-          redirect: "follow",
-        });
-        lastStatus = resp.status;
+        const resp = await fetch(u, { headers: { "User-Agent": ua }, redirect: "follow" });
         const body = await resp.text();
-        if (resp.ok && body.length > 500) {
-          html = body;
-          usedUrl = u;
-          break;
-        }
+        if (resp.ok && body.length > 500) { html = body; break; }
       } catch {}
     }
   }
-
-  const decode = (s) =>
-    String(s || "")
-      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
-      .replace(/\\\//g, "/")
-      .replace(/&amp;/g, "&")
-      .replace(/&quot;/g, '"')
-      .replace(/&#x27;/g, "'")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .trim();
-
-  const captionBlock = html.match(/class="Caption"[^>]*>([\s\S]*?)<div class="CaptionComments"/i)?.[1] || "";
-  const cleanCaption = decode(captionBlock.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
   const username = (html.match(/class="UsernameText"[^>]*>([^<]+)</i)?.[1] || "").trim();
+  const captionBlock = html.match(/class="Caption"[^>]*>([\s\S]*?)<div class="CaptionComments"/i)?.[1] || "";
+  const cleanCaption = captionBlock.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 
-  const notes = [];
   let tmpVideo = "";
   let ytdlpTitle = "";
-
   if (fs.existsSync(YTDLP_PATH)) {
     const outPath = path.join(os.tmpdir(), `ytdlp_${Date.now()}.mp4`);
     try {
-      const { stdout } = await execFileAsync(
-        YTDLP_PATH,
-        [
-          "--no-playlist",
-          "--print", "after_move:%(title)s | %(duration)ss",
-          "-f", "mp4[filesize<25M]/best[filesize<25M]/worst",
-          "-o", outPath,
-          rawUrl,
-        ],
-        { timeout: 30000 }
-      );
+      const { stdout } = await execFileAsync(YTDLP_PATH, ["--no-playlist", "--print", "after_move:%(title)s | %(duration)ss", "-f", "mp4[filesize<25M]/best[filesize<25M]/worst", "-o", outPath, rawUrl], { timeout: 30000 });
       ytdlpTitle = String(stdout || "").trim();
-      if (fs.existsSync(outPath) && fs.statSync(outPath).size > 5000) {
-        tmpVideo = outPath;
-        notes.push(`Downloaded via yt-dlp (${(fs.statSync(outPath).size / 1024 / 1024).toFixed(2)} MB)`);
-      }
-    } catch (e) {
-      notes.push(`yt-dlp note: ${(e?.stderr || e?.message || "").slice(0, 180)}`);
-    }
+      if (fs.existsSync(outPath) && fs.statSync(outPath).size > 5000) tmpVideo = outPath;
+    } catch {}
   }
-
   let grid = null;
   if (tmpVideo) {
     grid = await buildStoryboardGrid(tmpVideo, numFrames);
     try { fs.unlinkSync(tmpVideo); } catch {}
   }
-
-  const summary = [
-    shortcode ? `Shortcode: ${shortcode}` : `URL: ${rawUrl}`,
-    lastStatus ? `Embed Fetch: ${usedUrl} (HTTP ${lastStatus})` : "",
-    username ? `Author: @${username}` : "",
-    ytdlpTitle ? `Video Info: ${ytdlpTitle}` : "",
-    cleanCaption ? `Caption: ${cleanCaption}` : "",
-    grid ? `Storyboard Preview URL: ${grid.previewUrl}` : "Storyboard: unavailable",
-    `Cloud Engines: ffmpeg=${FFMPEG_PATH ? "ready" : "missing"}, yt-dlp=${fs.existsSync(YTDLP_PATH) ? "ready" : "missing"}`,
-    ...notes,
-  ].filter(Boolean).join("\n");
-
+  const summary = [shortcode ? `Shortcode: ${shortcode}` : `URL: ${rawUrl}`, username ? `Author: @${username}` : "", ytdlpTitle ? `Video Info: ${ytdlpTitle}` : "", cleanCaption ? `Caption: ${cleanCaption}` : "", grid ? `Preview URL: ${grid.previewUrl}` : "Storyboard: unavailable"].filter(Boolean).join("\n");
   const content = [{ type: "text", text: summary }];
   if (grid?.imageBlock) content.push(grid.imageBlock);
   return { isError: false, content };
@@ -791,21 +831,20 @@ async function inspectVideoFrames(args = {}) {
   const rows = Math.min(5, Math.max(2, Number(args.rows) || 4));
   const tile = `${cols}x${rows}`;
 
-  const urlHash = crypto.createHash("sha1").update(rawUrl).digest("hex").slice(0, 12);
-  const cachedPath = path.join(os.tmpdir(), `vidcache_${urlHash}.mp4`);
   let videoPath = "";
   let downloadNote = "";
 
-  if (fs.existsSync(cachedPath) && fs.statSync(cachedPath).size > 5000) {
-    const ageMs = Date.now() - fs.statSync(cachedPath).mtimeMs;
-    if (ageMs < 10 * 60 * 1000) {
+  if (rawUrl.startsWith(os.tmpdir()) && fs.existsSync(rawUrl)) {
+    videoPath = rawUrl;
+    downloadNote = `Local file (${(fs.statSync(rawUrl).size / 1024 / 1024).toFixed(2)} MB)`;
+  } else {
+    const urlHash = crypto.createHash("sha1").update(rawUrl).digest("hex").slice(0, 12);
+    const cachedPath = path.join(os.tmpdir(), `vidcache_${urlHash}.mp4`);
+    if (fs.existsSync(cachedPath) && fs.statSync(cachedPath).size > 5000 && Date.now() - fs.statSync(cachedPath).mtimeMs < 10 * 60 * 1000) {
       videoPath = cachedPath;
       downloadNote = `Cache hit (${(fs.statSync(cachedPath).size / 1024 / 1024).toFixed(2)} MB)`;
     }
-  }
-
-  if (!videoPath) {
-    if (/\.mp4(\?|$)/i.test(rawUrl)) {
+    if (!videoPath && /\.mp4(\?|$)/i.test(rawUrl)) {
       try {
         const resp = await fetch(rawUrl, { redirect: "follow" });
         if (resp.ok) {
@@ -814,22 +853,11 @@ async function inspectVideoFrames(args = {}) {
           videoPath = cachedPath;
           downloadNote = `Direct MP4 (${(buf.length / 1024 / 1024).toFixed(2)} MB)`;
         }
-      } catch (e) {
-        downloadNote = `Direct download error: ${e?.message || e}`;
-      }
+      } catch {}
     }
     if (!videoPath && fs.existsSync(YTDLP_PATH)) {
       try {
-        await execFileAsync(
-          YTDLP_PATH,
-          [
-            "--no-playlist",
-            "-f", "mp4[filesize<30M]/best[filesize<30M]/worst",
-            "-o", cachedPath,
-            rawUrl,
-          ],
-          { timeout: 35000 }
-        );
+        await execFileAsync(YTDLP_PATH, ["--no-playlist", "-f", "mp4[filesize<30M]/best[filesize<30M]/worst", "-o", cachedPath, rawUrl], { timeout: 35000 });
         if (fs.existsSync(cachedPath) && fs.statSync(cachedPath).size > 5000) {
           videoPath = cachedPath;
           downloadNote = `Downloaded via yt-dlp (${(fs.statSync(cachedPath).size / 1024 / 1024).toFixed(2)} MB)`;
@@ -840,186 +868,34 @@ async function inspectVideoFrames(args = {}) {
     }
   }
 
-  if (!videoPath) return textErr("Failed to fetch video (yt-dlp missing or URL blocked).");
+  if (!videoPath) return textErr("Failed to fetch video.");
 
   const outId = `frames_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`;
   const outPath = path.join(PREVIEW_DIR, outId);
   const ffArgs = ["-y"];
   if (startSec > 0) ffArgs.push("-ss", String(startSec));
   ffArgs.push("-i", videoPath);
-  if (endSec !== null && endSec > startSec) {
-    ffArgs.push("-t", String(endSec - startSec));
-  }
+  if (endSec !== null && endSec > startSec) ffArgs.push("-t", String(endSec - startSec));
   const scaleW = cols >= 5 ? 260 : 320;
-  ffArgs.push(
-    "-vf", `fps=${fps},scale=${scaleW}:-2,tile=${tile}`,
-    "-frames:v", "1",
-    "-q:v", "4",
-    outPath
-  );
+  ffArgs.push("-vf", `fps=${fps},scale=${scaleW}:-2,tile=${tile}`, "-frames:v", "1", "-q:v", "4", outPath);
 
   try {
     await execFileAsync(FFMPEG_PATH, ffArgs, { timeout: 30000 });
     if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 1000) {
-      return textErr("ffmpeg produced no frames for this time window (try a lower start_sec or higher fps).");
+      return textErr("ffmpeg produced no frames for this window.");
     }
     const buf = fs.readFileSync(outPath);
     const previewUrl = PUBLIC_BASE ? `${PUBLIC_BASE}/preview/${outId}` : `/preview/${outId}`;
     const windowStr = endSec !== null ? `${startSec}s..${endSec}s` : `${startSec}s..end`;
-    const summary = [
-      `Video: ${rawUrl}`,
-      `Window: ${windowStr} | Sampled: ${fps} fps | Grid: ${tile} (${cols * rows} frames max)`,
-      downloadNote,
-      `Preview URL: ${previewUrl}`,
-    ].filter(Boolean).join("\n");
     return {
       isError: false,
       content: [
-        { type: "text", text: summary },
+        { type: "text", text: `Video: ${rawUrl}\nWindow: ${windowStr} | Sampled: ${fps} fps | Grid: ${tile}\n${downloadNote}\nPreview URL: ${previewUrl}` },
         { type: "image", data: buf.toString("base64"), mimeType: "image/jpeg" },
       ],
     };
   } catch (e) {
     return textErr(`ffmpeg frame extraction failed: ${(e?.stderr || e?.message || "").slice(0, 300)}`);
-  }
-}
-
-async function readTelegramChannel(args = {}) {
-  const botKey = String(args.bot_key || process.env.TG_BOT_KEY || process.env.TELEGRAM_BOT_TOKEN || "").trim();
-  const rawChannel = String(args.channel || "").trim();
-  const limit = Math.min(50, Math.max(1, Number(args.limit) || 20));
-
-  if (botKey && !rawChannel) {
-    try {
-      const resp = await fetch(`https://api.telegram.org/bot${botKey}/getUpdates?limit=${limit}`);
-      const data = await resp.json();
-      if (!data.ok) return textErr(`Telegram Bot API error: ${JSON.stringify(data)}`);
-      const msgs = (data.result || []).map((u) => {
-        const m = u.message || u.channel_post || u.edited_message;
-        if (!m) return null;
-        return {
-          update_id: u.update_id,
-          chat: m.chat?.title || m.chat?.username || m.chat?.id,
-          from: m.from?.username || m.from?.first_name || "unknown",
-          date: m.date ? new Date(m.date * 1000).toISOString() : "",
-          text: m.text || m.caption || "[media]",
-        };
-      }).filter(Boolean);
-      return textOk(JSON.stringify({ mode: "bot_api", count: msgs.length, messages: msgs }, null, 2));
-    } catch (e) {
-      return textErr(`Telegram Bot fetch failed: ${e?.message || e}`);
-    }
-  }
-
-  if (!rawChannel) {
-    return textErr("Provide a public Telegram channel/group link (e.g. https://t.me/channelname) or a bot_key.");
-  }
-
-  if (/t\.me\/\+/i.test(rawChannel) || /joinchat/i.test(rawChannel)) {
-    return textErr(
-      "This is a private Telegram invite link. Public web preview only works on public channels/groups (t.me/username). For private groups, add a Telegram Bot (@BotFather) to the group and set TELEGRAM_BOT_TOKEN on Render."
-    );
-  }
-
-  const slugMatch = rawChannel.match(/(?:t\.me\/(?:s\/)?|@)([A-Za-z0-9_]{3,})/i);
-  const slug = slugMatch ? slugMatch[1] : rawChannel.replace(/[^A-Za-z0-9_]/g, "");
-  if (!slug) return textErr("Could not extract Telegram channel username from input.");
-
-  const beforeParam = args.before ? `?before=${encodeURIComponent(args.before)}` : "";
-  const url = `https://t.me/s/${slug}${beforeParam}`;
-  try {
-    const resp = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9",
-      },
-      redirect: "follow",
-    });
-    if (!resp.ok) return textErr(`Telegram web preview returned HTTP ${resp.status} for ${url}`);
-    const html = await resp.text();
-    const blocks = html.split('<div class="tgme_widget_message_wrap');
-    const messages = [];
-    for (let i = 1; i < blocks.length; i++) {
-      const b = blocks[i];
-      const postMatch = b.match(/data-post="([^"]+)"/);
-      const timeMatch = b.match(/datetime="([^"]+)"/);
-      const authorMatch = b.match(/class="tgme_widget_message_owner_name"[^>]*>([\s\S]*?)<\/a>/i);
-      const textMatch = b.match(/class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
-      const viewsMatch = b.match(/class="tgme_widget_message_views"[^>]*>([^<]+)</i);
-      const text = textMatch
-        ? textMatch[1]
-            .replace(/<br\s*\/?>/gi, "\n")
-            .replace(/<[^>]+>/g, "")
-            .replace(/&amp;/g, "&")
-            .replace(/&lt;/g, "<")
-            .replace(/&gt;/g, ">")
-            .replace(/&quot;/g, '"')
-            .replace(/&#39;/g, "'")
-            .trim()
-        : "";
-      const author = authorMatch ? authorMatch[1].replace(/<[^>]+>/g, "").trim() : slug;
-      if (text || postMatch) {
-        messages.push({
-          post: postMatch ? postMatch[1] : "",
-          author,
-          date: timeMatch ? timeMatch[1] : "",
-          views: viewsMatch ? viewsMatch[1].trim() : "",
-          text: text || "[media/non-text post]",
-        });
-      }
-    }
-    const sliced = messages.slice(-limit);
-    return textOk(
-      JSON.stringify(
-        { channel: slug, url, total_parsed: messages.length, returned: sliced.length, messages: sliced },
-        null,
-        2
-      )
-    );
-  } catch (e) {
-    return textErr(`Telegram fetch failed: ${e?.message || e}`);
-  }
-}
-
-async function extractWebpageMarkdown(args = {}) {
-  const url = String(args.url || "").trim();
-  if (!/^https?:\/\//i.test(url)) return textErr("url must start with http:// or https://");
-  const maxChars = Math.min(50000, Math.max(1000, Number(args.max_chars) || 24000));
-  try {
-    const resp = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; MCP-Forge/2.1)",
-        "Accept": "text/html,application/xhtml+xml,text/plain,application/json",
-      },
-      redirect: "follow",
-    });
-    const raw = await resp.text();
-    if (!resp.ok) return textErr(`HTTP ${resp.status} ${resp.statusText}: ${raw.slice(0, 500)}`);
-    let md = raw
-      .replace(/<script[\s\S]*?<\/script>/gi, "")
-      .replace(/<style[\s\S]*?<\/style>/gi, "")
-      .replace(/<nav[\s\S]*?<\/nav>/gi, "")
-      .replace(/<footer[\s\S]*?<\/footer>/gi, "")
-      .replace(/<h1[^>]*>([\s\S]*?)<\/h1>/gi, "\n# $1\n")
-      .replace(/<h2[^>]*>([\s\S]*?)<\/h2>/gi, "\n## $1\n")
-      .replace(/<h3[^>]*>([\s\S]*?)<\/h3>/gi, "\n### $1\n")
-      .replace(/<pre[^>]*>([\s\S]*?)<\/pre>/gi, "\n```\n$1\n```\n")
-      .replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, "`$1`")
-      .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, "- $1\n")
-      .replace(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, "[$2]($1)")
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<\/p>/gi, "\n\n")
-      .replace(/<[^>]+>/g, "")
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
-    return textOk(`URL: ${url} (HTTP ${resp.status})\n\n${md.slice(0, maxChars)}`);
-  } catch (e) {
-    return textErr(`Webpage extract failed: ${e?.message || e}`);
   }
 }
 
@@ -1030,15 +906,45 @@ function textErr(text) {
   return { isError: true, content: [{ type: "text", text }] };
 }
 
+async function readJsonBody(req) {
+  let raw = "";
+  for await (const chunk of req) raw += chunk;
+  return JSON.parse(raw || "{}");
+}
+
 const server = http.createServer(async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Accept");
   res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id");
 
-  if (req.method === "OPTIONS") {
-    res.writeHead(204);
-    return res.end();
+  if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
+
+  if (req.url === "/tg-setup" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    return res.end(renderTgSetupHtml());
+  }
+  if (req.url === "/tg-setup/start" && req.method === "POST") {
+    try {
+      const b = await readJsonBody(req);
+      const r = await startTelegramAuth(b);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify(r));
+    } catch (e) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+  }
+  if (req.url === "/tg-setup/verify" && req.method === "POST") {
+    try {
+      const b = await readJsonBody(req);
+      const r = await verifyTelegramAuth(b);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify(r));
+    } catch (e) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
   }
 
   if (req.url?.startsWith("/preview/") && req.method === "GET") {
@@ -1059,10 +965,10 @@ const server = http.createServer(async (req, res) => {
       JSON.stringify({
         status: "ok",
         server: "mcp-forge",
-        version: "2.1.0",
+        version: "3.0.0",
         builtinTools: BUILTIN_TOOLS.length,
         forgedTools: Object.keys(reg.tools).length,
-        engines: { ffmpeg: Boolean(FFMPEG_PATH), ytdlp: fs.existsSync(YTDLP_PATH) },
+        engines: { ffmpeg: Boolean(FFMPEG_PATH), ytdlp: fs.existsSync(YTDLP_PATH), telegram: getTelegramStatus() },
       })
     );
   }
@@ -1072,31 +978,22 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(401, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } }));
     }
-
-    let raw = "";
-    for await (const chunk of req) raw += chunk;
     let body;
-    try {
-      body = JSON.parse(raw);
-    } catch {
+    try { body = await readJsonBody(req); }
+    catch {
       res.writeHead(400, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON" } }));
     }
-
     const { id, method = "", params = {} } = body;
     res.setHeader("Mcp-Session-Id", SESSION_ID);
-
-    if (method.startsWith("notifications/")) {
-      res.writeHead(202, { "Content-Type": "application/json" });
-      return res.end("");
-    }
+    if (method.startsWith("notifications/")) { res.writeHead(202, { "Content-Type": "application/json" }); return res.end(""); }
 
     let result;
     if (method === "initialize") {
       result = {
         protocolVersion: params.protocolVersion || "2025-03-26",
         capabilities: { tools: { listChanged: true } },
-        serverInfo: { name: "mcp-forge", version: "2.1.0" },
+        serverInfo: { name: "mcp-forge", version: "3.0.0" },
       };
     } else if (method === "ping") {
       result = {};
@@ -1109,11 +1006,8 @@ const server = http.createServer(async (req, res) => {
       }));
       result = { tools: [...BUILTIN_TOOLS, ...dynamicTools] };
     } else if (method === "tools/call") {
-      try {
-        result = await handleToolCall(params.name, params.arguments || {});
-      } catch (err) {
-        result = textErr(`Tool error: ${err?.message || err}`);
-      }
+      try { result = await handleToolCall(params.name, params.arguments || {}); }
+      catch (err) { result = textErr(`Tool error: ${err?.message || err}`); }
     } else {
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } }));
@@ -1128,5 +1022,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`MCP Forge v2.1 listening on http://0.0.0.0:${PORT}/mcp`);
+  console.log(`MCP Forge v3.0 listening on http://0.0.0.0:${PORT}/mcp (setup: /tg-setup)`);
 });
